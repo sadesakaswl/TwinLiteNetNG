@@ -349,10 +349,22 @@ class AvgDownsampler(nn.Module):
         return input
 
 
+class PixelRMSNorm(nn.RMSNorm):
+    """Normalize channels per pixel, retaining a learned offset like the old BN."""
+
+    def __init__(self, channels: int, eps: float = 1e-5) -> None:
+        super().__init__(channels, eps=eps)
+        self.bias = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return (super().forward(x.movedim(1, -1)) + self.bias).movedim(-1, 1)
+
+
 class SpatialLinear(nn.Module):
     """Filter spatially (and optionally downsample) before mixing channels per pixel."""
 
-    def __init__(self, in_channels: int, out_channels: int, *, stride: int = 1) -> None:
+    def __init__(self, in_channels: int, out_channels: int, *, stride: int = 1,
+                 norm_layer: type[nn.Module] = PixelRMSNorm) -> None:
         super().__init__()
         # Use a wider spatial window when replacing the multi-scale ESP downsamplers.
         if stride == 2:
@@ -368,7 +380,7 @@ class SpatialLinear(nn.Module):
                 groups=in_channels, bias=False,
             )
         self.mix = nn.Linear(in_channels, out_channels, bias=False)
-        self.norm = nn.BatchNorm2d(out_channels)
+        self.norm = norm_layer(out_channels)
         self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -443,7 +455,7 @@ class Encoder(nn.Module):
     '''
     This class defines the ESPNet-C network in the paper
     '''
-    def __init__(self, config: str) -> None:
+    def __init__(self, config: str, *, legacy_batchnorm: bool = False) -> None:
         super().__init__()
         chanel_img = CHANNELS
         model_cfg = MODEL_CONFIGS[config]
@@ -453,11 +465,18 @@ class Encoder(nn.Module):
         self.sample2 = AvgDownsampler(1)
 
         linear_mixer = model_cfg.get("linear_mixer", False)
-        fusion = SpatialLinear if linear_mixer else ConvBatchnormRelu
+        norm = PixelRMSNorm if linear_mixer and not legacy_batchnorm else nn.BatchNorm2d
+        if norm is PixelRMSNorm:
+            self.level1.bn = norm(channels[0])
+
+        def fusion(in_channels: int, out_channels: int) -> nn.Module:
+            if linear_mixer:
+                return SpatialLinear(in_channels, out_channels, norm_layer=norm)
+            return ConvBatchnormRelu(in_channels, out_channels)
 
         def downsample(in_channels: int, out_channels: int) -> nn.Module:
             if linear_mixer:
-                return SpatialLinear(in_channels, out_channels, stride=2)
+                return SpatialLinear(in_channels, out_channels, stride=2, norm_layer=norm)
             return StrideESP(in_channels, out_channels)
 
         self.b1 = fusion(channels[0] + chanel_img, channels[1])
@@ -568,7 +587,8 @@ class MuonUpBlock(nn.Module):
             out_channels, out_channels, kernel, padding=(kernel[0] // 2, kernel[1] // 2),
             groups=out_channels, bias=False,
         )
-        self.norm = nn.BatchNorm2d(out_channels, eps=1e-03)
+        groups = next(g for g in range(min(8, out_channels), 0, -1) if out_channels % g == 0)
+        self.norm = nn.GroupNorm(groups, out_channels, eps=1e-03)
         self.linear_fusion = linear_fusion
         if linear_fusion:
             self.gate = nn.Linear(2 * out_channels, out_channels, bias=False)
@@ -594,12 +614,16 @@ class MuonUpBlock(nn.Module):
 
 
 class MuonDecoder(nn.Module):
-    def __init__(self, channels: tuple[int, int, int, int, int], *, directional: bool = False) -> None:
+    def __init__(self, channels: tuple[int, int, int, int, int], *, directional: bool = False,
+                 legacy_batchnorm: bool = False) -> None:
         super().__init__()
         fine_width = min(channels[0], 8)
         self.coarse = MuonUpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
         # Give the lane head a vertical bias without adding another spatial pass.
         self.fine = MuonUpBlock(channels[0], fine_width, (5, 1) if directional else (3, 3))
+        if legacy_batchnorm:
+            for block in (self.coarse, self.fine):
+                block.norm = nn.BatchNorm2d(block.spatial.out_channels, eps=1e-3)
         self.classifier = nn.Linear(fine_width, 2)
 
     def _load_from_state_dict(self, state_dict, prefix, *args):
@@ -621,15 +645,13 @@ class SingleLiteNetPlus(nn.Module):
     This class defines the ESPNet network
     '''
 
-    def __init__(self, config: str = "nano", *, directional: bool = False) -> None:
-
+    def __init__(self, config: str = "nano", *, directional: bool = False, legacy_batchnorm: bool = False) -> None:
         super().__init__()
         channels = MODEL_CONFIGS[config]["channels"]
-        self.encoder = Encoder(config)
-
-
+        self.encoder = Encoder(config, legacy_batchnorm=legacy_batchnorm)
+        linear = MODEL_CONFIGS[config].get("linear_mixer", False)
         self.caam = CAAM(
-            channels[2], channels[2], (2, 4), nn.BatchNorm2d, linear=MODEL_CONFIGS[config].get("linear_mixer", False),
+            channels[2], channels[2], (2, 4), PixelRMSNorm if linear and not legacy_batchnorm else nn.BatchNorm2d, linear=linear,
         )
         self.conv_caam = (
             LinearCAAMProjection(channels[2], channels[1]) if self.caam.linear
@@ -639,7 +661,7 @@ class SingleLiteNetPlus(nn.Module):
         self.use_muon_decoder = MODEL_CONFIGS[config].get("linear_mixer", False)
         if self.use_muon_decoder:
             self.skip_projection = MuonSkipProjection(channels)
-            self.decoder = MuonDecoder(channels, directional=directional)
+            self.decoder = MuonDecoder(channels, directional=directional, legacy_batchnorm=legacy_batchnorm)
         else:
             self.up_1 = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
             self.up_2 = UpConvBlock(channels[0],8) #out: Hx2, Wx2
@@ -672,16 +694,15 @@ class TwinLiteNetPlus(nn.Module):
     This class defines the ESPNet network
     '''
 
-    def __init__(self, config: str = "nano") -> None:
-
+    def __init__(self, config: str = "nano", *, legacy_batchnorm: bool = False) -> None:
         super().__init__()
         channels = MODEL_CONFIGS[config]["channels"]
-        self.encoder = Encoder(config)
+        self.encoder = Encoder(config, legacy_batchnorm=legacy_batchnorm)
         self.sigle_ll = False
         self.sigle_da = False
-
+        linear = MODEL_CONFIGS[config].get("linear_mixer", False)
         self.caam = CAAM(
-            channels[2], channels[2], (2, 4), nn.BatchNorm2d, linear=MODEL_CONFIGS[config].get("linear_mixer", False),
+            channels[2], channels[2], (2, 4), PixelRMSNorm if linear and not legacy_batchnorm else nn.BatchNorm2d, linear=linear,
         )
         self.conv_caam = (
             LinearCAAMProjection(channels[2], channels[1]) if self.caam.linear
@@ -691,8 +712,8 @@ class TwinLiteNetPlus(nn.Module):
         self.use_muon_decoder = MODEL_CONFIGS[config].get("linear_mixer", False)
         if self.use_muon_decoder:
             self.skip_projection = MuonSkipProjection(channels)
-            self.decoder_da = MuonDecoder(channels)
-            self.decoder_ll = MuonDecoder(channels, directional=True)
+            self.decoder_da = MuonDecoder(channels, legacy_batchnorm=legacy_batchnorm)
+            self.decoder_ll = MuonDecoder(channels, directional=True, legacy_batchnorm=legacy_batchnorm)
         else:
             self.up_1_da = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
             self.up_2_da = UpConvBlock(channels[0],8) #out: Hx2, Wx2
