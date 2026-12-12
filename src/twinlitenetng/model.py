@@ -600,11 +600,19 @@ class MuonDecoder(nn.Module):
         self.coarse = MuonUpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
         # Give the lane head a vertical bias without adding another spatial pass.
         self.fine = MuonUpBlock(channels[0], fine_width, (5, 1) if directional else (3, 3))
-        self.classifier = nn.Conv2d(fine_width, 2, 1)
+        self.classifier = nn.Linear(fine_width, 2)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        # Old checkpoints stored this per-pixel projection as a 1x1 Conv2d.
+        key = prefix + "classifier.weight"
+        weight = state_dict.get(key)
+        if weight is not None and weight.shape == (*self.classifier.weight.shape, 1, 1):
+            state_dict[key] = weight.flatten(1)
+        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def forward(self, x: Tensor, fine: Tensor, coarse: Tensor, size: tuple[int, int]) -> Tensor:
         x = self.fine(self.coarse(x, coarse), fine)
-        logits = self.classifier(x)
+        logits = self.classifier(x.movedim(1, -1)).movedim(-1, 1)
         return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
 
 

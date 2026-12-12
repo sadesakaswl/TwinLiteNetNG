@@ -118,10 +118,11 @@ class MuonEncoderTests(unittest.TestCase):
     def test_dual_head_muon_nano_parameter_budget(self) -> None:
         model = TwinLiteNetPlus("muon-nano")
         total = sum(param.numel() for param in model.parameters())
-        # Match the training optimizer split: only rank-two parameters use Muon.
-        muon = sum(param.numel() for param in model.parameters() if param.ndim == 2)
+        from twinlitenetng.training import split_parameters
+
+        muon = sum(param.numel() for param in split_parameters(model)[0])
         self.assertLessEqual(total, 34_580)
-        self.assertGreaterEqual(muon / total, 0.4)
+        self.assertGreaterEqual(muon / total, 0.96)
 
     def test_learned_skip_and_both_head_shapes(self) -> None:
         old_threads = torch.get_num_threads()

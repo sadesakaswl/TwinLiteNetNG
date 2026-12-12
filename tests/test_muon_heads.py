@@ -4,7 +4,8 @@ import torch
 from torch import nn
 
 from twinlitenetng.engine import create_model
-from twinlitenetng.model import SingleLiteNetPlus, UpConvBlock
+from twinlitenetng.model import SingleLiteNetPlus, TwinLiteNetPlus, UpConvBlock
+from twinlitenetng.training import split_parameters
 
 
 class MuonHeadTests(unittest.TestCase):
@@ -23,23 +24,36 @@ class MuonHeadTests(unittest.TestCase):
                 self.assertEqual(twin_head.fine.spatial.kernel_size, kernel)
                 self.assertIsInstance(create_model("nano", task, device).out, UpConvBlock)
 
-    def test_classifier_and_hidden_mixers_use_different_optimizers(self) -> None:
+    def test_muon_parameter_routing(self) -> None:
         device = torch.device("cpu")
         for task in ("DA", "LL", "both"):
             with self.subTest(task=task):
                 model = create_model("muon-nano", task, device)
-                # Match train's rank-based optimizer split.
-                muon = torch.optim.Muon(p for p in model.parameters() if p.ndim == 2)
-                adamw = torch.optim.AdamW(p for p in model.parameters() if p.ndim != 2)
-                muon_ids = {id(p) for group in muon.param_groups for p in group["params"]}
-                adamw_ids = {id(p) for group in adamw.param_groups for p in group["params"]}
+                muon_params, adamw_params = split_parameters(model)
+                self.assertIsInstance(muon_params, list)
+                self.assertIsInstance(adamw_params, list)
+                muon_ids = {id(p) for p in muon_params}
+                adamw_ids = {id(p) for p in adamw_params}
+                self.assertEqual(len(muon_ids), len(muon_params))
+                self.assertEqual(len(adamw_ids), len(adamw_params))
+                self.assertFalse(muon_ids & adamw_ids)
+                for name, param in model.named_parameters():
+                    expected_ids = muon_ids if param.ndim >= 2 or name.endswith(".gate_scale") else adamw_ids
+                    self.assertIn(id(param), expected_ids, name)
+                self.assertEqual(muon_ids | adamw_ids, {id(p) for p in model.parameters()})
+
                 heads = (model.decoder_da, model.decoder_ll) if task == "both" else (model.decoder,)
                 for head in heads:
-                    self.assertIsInstance(head.classifier, nn.Conv2d)
-                    self.assertEqual(head.classifier.kernel_size, (1, 1))
-                    for param in head.classifier.parameters():
-                        self.assertIn(id(param), adamw_ids)
-                        self.assertNotIn(id(param), muon_ids)
-                    for mixer in (head.coarse.mix, head.fine.mix):
-                        self.assertIn(id(mixer.weight), muon_ids)
-                        self.assertNotIn(id(mixer.weight), adamw_ids)
+                    self.assertIsInstance(head.classifier, nn.Linear)
+                    self.assertEqual(head.classifier.out_features, 2)
+
+    def test_load_legacy_convolution_classifier_weights(self) -> None:
+        model = TwinLiteNetPlus("muon-nano")
+        legacy = model.state_dict()
+        for head in ("decoder_da", "decoder_ll"):
+            key = f"{head}.classifier.weight"
+            legacy[key] = legacy[key][:, :, None, None].clone()
+
+        restored = TwinLiteNetPlus("muon-nano")
+        restored.load_state_dict(legacy, strict=True)
+        torch.testing.assert_close(restored.state_dict(), model.state_dict())

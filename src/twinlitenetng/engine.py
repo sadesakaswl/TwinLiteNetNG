@@ -165,19 +165,20 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
     val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
-    from .training import CompiledMuon, CompiledTrainingObjective, TrainingObjective
+    from .training import (
+        CompiledMuon, CompiledTrainingObjective, MatrixMuon, TrainingObjective,
+        migrate_optimizer_states, split_parameters,
+    )
 
     objective_type = CompiledTrainingObjective if options.compile else TrainingObjective
     criterion = SegmentationLoss(hyp, data.task).to(device)
     objective = objective_type(model, criterion)
     eager_objective = TrainingObjective(model, criterion)
     full_batch = min(data.batch_size, len(train_loader.dataset))
-    matrices, other_params = [], []
-    for param in model.parameters():
-        (matrices if param.ndim == 2 else other_params).append(param)
+    matrices, other_params = split_parameters(model)
     muon_params = sum(p.numel() for p in matrices)
     print(f"Total network parameters: {total_params:,} | Muon: {muon_params:,} ({muon_params / total_params:.1%})")
-    muon_type = CompiledMuon if options.compile else torch.optim.Muon
+    muon_type = CompiledMuon if options.compile else MatrixMuon
     optimizers = {
         "muon": muon_type(
             matrices, lr=hyp.lr, momentum=hyp.muon_momentum, weight_decay=hyp.weight_decay,
@@ -198,6 +199,9 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
         start_epoch = checkpoint["epoch"]
         model.load_state_dict(checkpoint["state_dict"])
         if "optimizers" in checkpoint:
+            if "muon_layout" not in checkpoint:
+                migrate_optimizer_states(checkpoint, model, matrices, other_params)
+                print("Migrated optimizer groups; newly assigned Muon weights start with fresh momentum.")
             for name, optimizer in optimizers.items():
                 saved = checkpoint["optimizers"][name]
                 if name == "adamw":
@@ -241,6 +245,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
                 compute = objective if compiled_batch else eager_objective
                 focal, tversky, loss = compute(images, labels)
                 scaler.scale(loss).backward()
+                optimizers["muon"].prepare_grads()
                 for optimizer in optimizers.values():
                     scaler.step(optimizer)
                 scaler.update()
@@ -257,6 +262,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
             "state_dict": model.state_dict(),
             "ema_state_dict": ema.model.state_dict() if ema is not None else None,
             "updates": ema.updates if ema is not None else None,
+            "muon_layout": "kernel_rows_v1",
             "optimizers": {name: optimizer.state_dict() for name, optimizer in optimizers.items()},
             "scaler": scaler.state_dict(),
             "lr": lr,

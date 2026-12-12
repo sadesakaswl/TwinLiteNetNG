@@ -1,6 +1,7 @@
 import io
 import tempfile
 import unittest
+from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from twinlitenetng.inference import infer, overlay, photo_paths
 from twinlitenetng.model import SingleLiteNetPlus, TwinLiteNetPlus
 from twinlitenetng.model_config import MODEL_CONFIGS
 from twinlitenetng.settings import Hyperparameters
+from twinlitenetng.training import MatrixMuon, split_parameters
 
 
 class BothForeground(nn.Module):
@@ -46,10 +48,20 @@ class PortTests(unittest.TestCase):
                 torch.random.default_generator.manual_seed(0)
                 image = torch.randn(2, 3, 64, 96)
                 model = model_type("muon-nano")
-                matrices = [p for p in model.parameters() if p.ndim == 2]
-                other_params = [p for p in model.parameters() if p.ndim != 2]
-                muon = torch.optim.Muon(matrices, weight_decay=0, adjust_lr_fn="match_rms_adamw")
-                adamw = torch.optim.AdamW(other_params, weight_decay=0)
+                muon_params, adamw_params = split_parameters(model)
+                muon = MatrixMuon(muon_params, weight_decay=0, adjust_lr_fn="match_rms_adamw")
+                adamw = torch.optim.AdamW(adamw_params, weight_decay=0)
+                self.assertIsInstance(muon, torch.optim.Muon)
+                matrices = [p for group in muon.param_groups for p in group["params"]]
+                self.assertEqual(len(matrices), len(muon_params))
+                views = {p.data_ptr(): p for p in matrices}
+                for param in muon_params:
+                    self.assertIn(param.data_ptr(), views)
+                    matrix = views[param.data_ptr()]
+                    self.assertEqual(matrix.ndim, 2)
+                    self.assertEqual(matrix.numel(), param.numel())
+                    if param.ndim == 2:
+                        self.assertIs(matrix, param)
                 output = model(image)
                 if head_count == 1:
                     self.assertIsInstance(output, Tensor)
@@ -62,36 +74,41 @@ class PortTests(unittest.TestCase):
                     self.assertEqual(logits.shape, (2, 2, 64, 96))
                     self.assertTrue(torch.isfinite(logits).all())
 
-                tracked_matrices = {
+                tracked_weights = {
                     f"encoder.{name}": p for name, p in model.encoder.named_parameters() if p.ndim == 2
                 }
-                self.assertGreaterEqual(len(tracked_matrices), 4)
+                self.assertGreaterEqual(len(tracked_weights), 4)
                 decoder_names = ("decoder",) if head_count == 1 else ("decoder_da", "decoder_ll")
                 for decoder in decoder_names:
-                    for block in ("coarse", "fine"):
-                        path = f"{decoder}.{block}"
-                        weights = {
-                            f"{path}.{name}": p
-                            for name, p in model.get_submodule(path).named_parameters() if p.ndim == 2
-                        }
-                        self.assertTrue(weights, f"{path} has no hidden Muon matrices")
-                        tracked_matrices.update(weights)
-                before_muon = {name: p.detach().clone() for name, p in tracked_matrices.items()}
-                before_adamw = [p.detach().clone() for p in other_params]
+                    for name in ("classifier.weight", "coarse.mix.weight", "fine.mix.weight",
+                                 "coarse.spatial.weight", "fine.spatial.weight", "fine.gate_scale"):
+                        path = f"{decoder}.{name}"
+                        tracked_weights[path] = model.get_parameter(path)
+                before_muon = {name: p.detach().clone() for name, p in tracked_weights.items()}
+                before_adamw = [p.detach().clone() for p in adamw_params]
 
                 sum(logits.square().mean() for logits in outputs).backward()
+                muon.prepare_grads()
+                for name, param in tracked_weights.items():
+                    matrix = views[param.data_ptr()]
+                    self.assertIsNotNone(param.grad, name)
+                    torch.testing.assert_close(matrix.grad, param.grad.reshape_as(matrix), msg=name)
                 muon.step()
                 adamw.step()
 
-                for name, param in tracked_matrices.items():
-                    self.assertIn("momentum_buffer", muon.state.get(param, {}), name)
+                for name, param in tracked_weights.items():
+                    matrix = views[param.data_ptr()]
+                    self.assertIn("momentum_buffer", muon.state.get(matrix, {}), name)
                     self.assertTrue(torch.isfinite(param).all(), name)
                     self.assertFalse(torch.equal(before_muon[name], param), name)
-                self.assertTrue(all(torch.isfinite(p).all() for p in other_params))
+                self.assertTrue(all(torch.isfinite(p).all() for p in adamw_params))
                 self.assertTrue(any(
                     "exp_avg" in adamw.state.get(new, {}) and not torch.equal(old, new)
-                    for old, new in zip(before_adamw, other_params, strict=True)
+                    for old, new in zip(before_adamw, adamw_params, strict=True)
                 ))
+                muon.zero_grad(set_to_none=True)
+                self.assertTrue(all(p.grad is None for p in matrices))
+                self.assertTrue(all(p.grad is None for p in muon_params))
 
     def test_letterbox_and_overlay_with_asymmetric_padding(self) -> None:
         image = torch.zeros(3, 5, 9, dtype=torch.uint8)
@@ -204,8 +221,12 @@ class PortTests(unittest.TestCase):
             self.assertTrue(all(state["momentum_buffer"].ndim == 2 for state in muon_state))
             adamw_state = checkpoint["optimizers"]["adamw"]["state"].values()
             self.assertTrue(adamw_state)
-            self.assertTrue(all(state["exp_avg"].ndim != 2 for state in adamw_state))
             self.assertTrue(all(state["step"].item() == 2 for state in adamw_state))
             model = load_model("muon-nano", "both", checkpoint_path, torch.device("cpu"), False)
-            self.assertEqual(len(muon_state), sum(p.ndim == 2 for p in model.parameters()))
+            muon_params, adamw_params = split_parameters(model)
+            self.assertEqual(len(muon_state), len(muon_params))
+            self.assertEqual(
+                Counter(state["exp_avg"].shape for state in adamw_state),
+                Counter(p.shape for p in adamw_params),
+            )
             torch.testing.assert_close(model.state_dict(), checkpoint["ema_state_dict"])
