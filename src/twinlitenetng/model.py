@@ -1,18 +1,11 @@
 import torch
-import torch.nn as nn
-import numpy as np
 import torch.nn.functional as F
-import sys
-from model import config as cfg 
-import matplotlib.pyplot as plt
-from torch.nn import Module, Conv2d, Parameter, Softmax
-import cv2
-import os
+from torch import Tensor, nn
+
+from .model_config import CHANNELS, MODEL_CONFIGS
 
 
-
-
-def patch_split(input, bin_size):
+def patch_split(input: Tensor, bin_size: tuple[int, int]) -> Tensor:
     """
     b c (bh rh) (bw rw) -> b (bh bw) rh rw c
     """
@@ -26,7 +19,7 @@ def patch_split(input, bin_size):
     out = out.view(B,-1,rH,rW,C) # [B, bin_num_h * bin_num_w, rH, rW, C]
     return out
 
-def patch_recover(input, bin_size):
+def patch_recover(input: Tensor, bin_size: tuple[int, int]) -> Tensor:
     """
     b (bh bw) rh rw c -> b c (bh rh) (bw rw)
     """
@@ -41,12 +34,12 @@ def patch_recover(input, bin_size):
     return out
 
 class GCN(nn.Module):
-    def __init__(self, num_node, num_channel):
+    def __init__(self, num_node: int, num_channel: int) -> None:
         super(GCN, self).__init__()
         self.conv1 = nn.Conv2d(num_node, num_node, kernel_size=1, bias=False)
         self.relu = nn.PReLU(num_node)
         self.conv2 = nn.Linear(num_channel, num_channel, bias=False)
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         # x: [B, bin_num_h * bin_num_w, K, C]
         out = self.conv1(x)
         out = self.relu(out + x)
@@ -56,7 +49,7 @@ class CAAM(nn.Module):
     """
     Class Activation Attention Module
     """
-    def __init__(self, feat_in, num_classes, bin_size, norm_layer):
+    def __init__(self, feat_in: int, num_classes: int, bin_size: tuple[int, int], norm_layer: type[nn.Module]) -> None:
         super(CAAM, self).__init__()
         feat_inner = feat_in // 2
         self.norm_layer = norm_layer
@@ -72,7 +65,7 @@ class CAAM(nn.Module):
         self.proj_query = nn.Linear(feat_in, feat_inner)
         self.proj_key = nn.Linear(feat_in, feat_inner)
         self.proj_value = nn.Linear(feat_in, feat_inner)
-              
+
         self.conv_out = nn.Sequential(
             nn.Conv2d(feat_inner, feat_in, kernel_size=1, bias=False),
             norm_layer(feat_in),
@@ -81,7 +74,7 @@ class CAAM(nn.Module):
         self.scale = feat_inner ** -0.5
         self.relu = nn.PReLU(1)
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         cam = self.conv_cam(x) # [B, K, H, W]
         cls_score = self.sigmoid(self.pool_cam(cam)) # [B, K, bin_num_h, bin_num_w]
 
@@ -104,23 +97,22 @@ class CAAM(nn.Module):
         local_feats = self.gcn(local_feats) # [B, bin_num_h * bin_num_w, K, C]
         global_feats = self.fuse(local_feats) # [B, 1, K, C]
         global_feats = self.relu(global_feats).repeat(1, x.shape[1], 1, 1) # [B, bin_num_h * bin_num_w, K, C]
-        
+
         query = self.proj_query(x) # [B, bin_num_h * bin_num_w, rH * rW, C//2]
         key = self.proj_key(local_feats) # [B, bin_num_h * bin_num_w, K, C//2]
         value = self.proj_value(global_feats) # [B, bin_num_h * bin_num_w, K, C//2]
-        
+
         aff_map = torch.matmul(query, key.transpose(2, 3)) # [B, bin_num_h * bin_num_w, rH * rW, K]
         aff_map = F.softmax(aff_map, dim=-1)
         out = torch.matmul(aff_map, value) # [B, bin_num_h * bin_num_w, rH * rW, C]
-        
+
         out = out.view(B, -1, rH, rW, value.shape[-1]) # [B, bin_num_h * bin_num_w, rH, rW, C]
         out = patch_recover(out, self.bin_size) # [B, C, H, W]
-        
+
         out_conv = self.conv_out(out)
         out = residual + out_conv
-        
-        return out
 
+        return out
 
 
 class ConvBatchnormRelu(nn.Module):
@@ -128,7 +120,7 @@ class ConvBatchnormRelu(nn.Module):
     This class defines the convolution layer with batch normalization and PReLU activation
     '''
 
-    def __init__(self, nIn, nOut, kSize=3, stride=1, groups=1,dropout_rate=0.0):
+    def __init__(self, nIn: int, nOut: int, kSize: int = 3, stride: int = 1, groups: int = 1, dropout_rate: float = 0.0) -> None:
         '''
 
         :param nIn: number of input channels
@@ -143,7 +135,7 @@ class ConvBatchnormRelu(nn.Module):
         self.act = nn.PReLU(nOut)
         self.dropout = nn.Dropout2d(dropout_rate) if dropout_rate > 0 else None
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         '''
         :param input: input feature map
         :return: transformed feature map
@@ -157,38 +149,12 @@ class ConvBatchnormRelu(nn.Module):
         return output
 
 
-# class C(nn.Module):
-#     '''
-#     This class is for a convolutional layer.
-#     '''
-
-#     def __init__(self, nIn, nOut, kSize, stride=1, groups=1):
-#         '''
-
-#         :param nIn: number of input channels
-#         :param nOut: number of output channels
-#         :param kSize: kernel size
-#         :param stride: optional stride rate for down-sampling
-#         '''
-#         super().__init__()
-#         padding = int((kSize - 1) / 2)
-#         self.conv = nn.Conv2d(nIn, nOut, kSize, stride=stride, padding=padding, bias=False,
-#                               groups=groups)
-
-#     def forward(self, input):
-#         '''
-#         :param input: input feature map
-#         :return: transformed feature map
-#         '''
-#         output = self.conv(input)
-#         return output
-
 class DilatedConv(nn.Module):
     '''
     This class defines the dilated convolution.
     '''
 
-    def __init__(self, nIn, nOut, kSize, stride=1, d=1, groups=1):
+    def __init__(self, nIn: int, nOut: int, kSize: int, stride: int = 1, d: int = 1, groups: int = 1) -> None:
         '''
         :param nIn: number of input channels
         :param nOut: number of output channels
@@ -201,7 +167,7 @@ class DilatedConv(nn.Module):
         self.conv = nn.Conv2d(nIn, nOut,kSize, stride=stride, padding=padding, bias=False,
                               dilation=d, groups=groups)
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         '''
         :param input: input feature map
         :return: transformed feature map
@@ -213,7 +179,7 @@ class BatchnormRelu(nn.Module):
     '''
         This class groups the batch normalization and PReLU activation
     '''
-    def __init__(self, nOut):
+    def __init__(self, nOut: int) -> None:
         '''
         :param nOut: output feature maps
         '''
@@ -222,7 +188,7 @@ class BatchnormRelu(nn.Module):
         self.bn = nn.BatchNorm2d(nOut, eps=1e-03)
         self.act = nn.PReLU(nOut)
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         '''
         :param input: input feature map
         :return: normalized and thresholded feature map
@@ -233,19 +199,19 @@ class BatchnormRelu(nn.Module):
 
 
 class DepthwiseSeparableConv(nn.Module):
-    def __init__(self, nin, nout, kernel_size=3, stride=1, dilation=1):
+    def __init__(self, nin: int, nout: int, kernel_size: int = 3, stride: int = 1, dilation: int = 1) -> None:
         super(DepthwiseSeparableConv, self).__init__()
         padding = int((kernel_size - 1) / 2) * dilation
         self.depthwise = nn.Conv2d(nin, nin, kernel_size, stride, padding, dilation, groups=nin, bias=False)
         self.pointwise = nn.Conv2d(nin, nout, 1, 1, 0, 1, 1, bias=False)
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         x = self.depthwise(x)
         x = self.pointwise(x)
         return x
 
 class StrideESP(nn.Module):
-    def __init__(self, nIn, nOut):
+    def __init__(self, nIn: int, nOut: int) -> None:
         super().__init__()
         n = int(nOut/5)
         n1 = nOut - 4*n
@@ -258,7 +224,7 @@ class StrideESP(nn.Module):
         self.bn = nn.BatchNorm2d(nOut, eps=1e-3)
         self.act = nn.PReLU(nOut)
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         output1 = self.c1(input)
         d1 = self.d1(output1)
         d2 = self.d2(output1)
@@ -277,14 +243,12 @@ class StrideESP(nn.Module):
         return output
 
 
-
-
 class DepthwiseESP(nn.Module):
     '''
     This class defines the ESP block, which is based on the following principle
         Reduce ---> Split ---> Transform --> Merge
     '''
-    def __init__(self, nIn, nOut, add=True):
+    def __init__(self, nIn: int, nOut: int, add: bool = True) -> None:
         '''
         :param nIn: number of input channels
         :param nOut: number of output channels
@@ -304,7 +268,7 @@ class DepthwiseESP(nn.Module):
         self.bn = BatchnormRelu(nOut)
         self.add = add
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         '''
         :param input: input feature map
         :return: transformed feature map
@@ -335,7 +299,7 @@ class AvgDownsampler(nn.Module):
     For example, if the input image is 512 x512 x3 and spatial dimensions of feature map size are 56x56xF, then
     this class will generate an output of 56x56x3
     '''
-    def __init__(self, samplingTimes):
+    def __init__(self, samplingTimes: int) -> None:
         '''
         :param samplingTimes: The rate at which you want to down-sample the image
         '''
@@ -345,7 +309,7 @@ class AvgDownsampler(nn.Module):
             #pyramid-based approach for down-sampling
             self.pool.append(nn.AvgPool2d(3, stride=2, padding=1))
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         '''
         :param input: Input RGB Image
         :return: down-sampled image (pyramid-based approach)
@@ -359,29 +323,30 @@ class Encoder(nn.Module):
     '''
     This class defines the ESPNet-C network in the paper
     '''
-    def __init__(self, config):
+    def __init__(self, config: str) -> None:
         super().__init__()
-        chanel_img = cfg.chanel_img
-        model_cfg = cfg.sc_ch_dict[config] 
-        self.level1 = ConvBatchnormRelu(chanel_img, model_cfg['chanels'][0], stride = 2)
+        chanel_img = CHANNELS
+        model_cfg = MODEL_CONFIGS[config]
+        channels = model_cfg["channels"]
+        self.level1 = ConvBatchnormRelu(chanel_img, channels[0], stride = 2)
         self.sample1 = AvgDownsampler(1)
         self.sample2 = AvgDownsampler(2)
 
-        self.b1 = ConvBatchnormRelu(model_cfg['chanels'][0] + chanel_img,model_cfg['chanels'][1])
-        self.level2_0 = StrideESP(model_cfg['chanels'][1], model_cfg['chanels'][2])
+        self.b1 = ConvBatchnormRelu(channels[0] + chanel_img,channels[1])
+        self.level2_0 = StrideESP(channels[1], channels[2])
 
         self.level2 = nn.ModuleList()
         for i in range(0, model_cfg['p']):
-            self.level2.append(DepthwiseESP(model_cfg['chanels'][2] , model_cfg['chanels'][2]))
-        self.b2 = ConvBatchnormRelu(model_cfg['chanels'][3] + chanel_img,model_cfg['chanels'][3] + chanel_img)
+            self.level2.append(DepthwiseESP(channels[2] , channels[2]))
+        self.b2 = ConvBatchnormRelu(channels[3] + chanel_img,channels[3] + chanel_img)
 
-        self.level3_0 = StrideESP(model_cfg['chanels'][3] + chanel_img, model_cfg['chanels'][3])
+        self.level3_0 = StrideESP(channels[3] + chanel_img, channels[3])
         self.level3 = nn.ModuleList()
         for i in range(0, model_cfg['q']):
-            self.level3.append(DepthwiseESP(model_cfg['chanels'][3] , model_cfg['chanels'][3]))
-        self.b3 = ConvBatchnormRelu(model_cfg['chanels'][4],model_cfg['chanels'][2])
-        
-    def forward(self, input):
+            self.level3.append(DepthwiseESP(channels[3] , channels[3]))
+        self.b3 = ConvBatchnormRelu(channels[4],channels[2])
+
+    def forward(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         '''
         :param input: Receives the input RGB image
         :return: the transformed feature map with spatial dimensions 1/8th of the input image
@@ -391,7 +356,7 @@ class Encoder(nn.Module):
         inp2 = self.sample2(input)
         output0_cat = self.b1(torch.cat([output0, inp1], 1))
         output1_0 = self.level2_0(output0_cat) # down-sampled
-        
+
         for i, layer in enumerate(self.level2):
             if i==0:
                 output1 = layer(output1_0)
@@ -407,24 +372,24 @@ class Encoder(nn.Module):
                 output2 = layer(output2)
         output2_cat=torch.cat([output2_0, output2], 1)
         out_encoder = self.b3(output2_cat)
-        
+
         return out_encoder,inp1,inp2
 
 class UpSimpleBlock(nn.Module):
-    def __init__(self, in_channels, out_channels):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
         self.deconv = nn.ConvTranspose2d(in_channels, out_channels, 2, stride=2, padding=0, output_padding=0, bias=False)
         self.bn = nn.BatchNorm2d(out_channels, eps=1e-03)
         self.act = nn.PReLU(out_channels)
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         output = self.deconv(input)
         output = self.bn(output)
         output = self.act(output)
         return output
 
 class UpConvBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, sub_dim=3, last=False,kernel_size = 3):
+    def __init__(self, in_channels: int, out_channels: int, sub_dim: int = 3, last: bool = False, kernel_size: int = 3) -> None:
         super(UpConvBlock, self).__init__()
         self.last=last
         self.up_conv = UpSimpleBlock(in_channels, out_channels)
@@ -432,9 +397,10 @@ class UpConvBlock(nn.Module):
             self.conv1 = ConvBatchnormRelu(out_channels+sub_dim,out_channels,kernel_size)
         self.conv2 = ConvBatchnormRelu(out_channels,out_channels,kernel_size)
 
-    def forward(self, x, ori_img=None):
+    def forward(self, x: Tensor, ori_img: Tensor | None = None) -> Tensor:
         x = self.up_conv(x)
         if not self.last:
+            assert ori_img is not None
             x = torch.cat([x, ori_img], dim=1)
             x = self.conv1(x)
         x = self.conv2(x)
@@ -445,29 +411,27 @@ class SingleLiteNetPlus(nn.Module):
     This class defines the ESPNet network
     '''
 
-    def __init__(self, args=None):
+    def __init__(self, config: str = "nano") -> None:
 
         super().__init__()
-        chanel_img = cfg.chanel_img
-        model_cfg = cfg.sc_ch_dict[args.config] 
-        self.encoder = Encoder(args.config)
+        channels = MODEL_CONFIGS[config]["channels"]
+        self.encoder = Encoder(config)
 
 
-        self.caam = CAAM(feat_in=cfg.sc_ch_dict[args.config]['chanels'][2], num_classes=cfg.sc_ch_dict[args.config]['chanels'][2],bin_size =(2,4), norm_layer=nn.BatchNorm2d)
-        self.conv_caam = ConvBatchnormRelu(cfg.sc_ch_dict[args.config]['chanels'][2],cfg.sc_ch_dict[args.config]['chanels'][1])
+        self.caam = CAAM(feat_in=channels[2], num_classes=channels[2],bin_size =(2,4), norm_layer=nn.BatchNorm2d)
+        self.conv_caam = ConvBatchnormRelu(channels[2],channels[1])
 
-        self.up_1 = UpConvBlock(cfg.sc_ch_dict[args.config]['chanels'][1],cfg.sc_ch_dict[args.config]['chanels'][0]) # out: Hx4, Wx4
-        self.up_2 = UpConvBlock(cfg.sc_ch_dict[args.config]['chanels'][0],8) #out: Hx2, Wx2
+        self.up_1 = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
+        self.up_2 = UpConvBlock(channels[0],8) #out: Hx2, Wx2
         self.out = UpConvBlock(8,2,last=True)
 
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> Tensor:
         '''
         :param input: RGB image
         :return: transformed feature map
         '''
         out_encoder,inp1,inp2=self.encoder(input)
-        #visualize_feature_map_subset(out_encoder, "outencoder", 128)
 
         out_caam=self.caam(out_encoder)
         out_caam=self.conv_caam(out_caam)
@@ -485,34 +449,32 @@ class TwinLiteNetPlus(nn.Module):
     This class defines the ESPNet network
     '''
 
-    def __init__(self, args=None):
+    def __init__(self, config: str = "nano") -> None:
 
         super().__init__()
-        chanel_img = cfg.chanel_img
-        model_cfg = cfg.sc_ch_dict[args.config] 
-        self.encoder = Encoder(args.config)
+        channels = MODEL_CONFIGS[config]["channels"]
+        self.encoder = Encoder(config)
         self.sigle_ll = False
         self.sigle_da = False
 
-        self.caam = CAAM(feat_in=cfg.sc_ch_dict[args.config]['chanels'][2], num_classes=cfg.sc_ch_dict[args.config]['chanels'][2],bin_size =(2,4), norm_layer=nn.BatchNorm2d)
-        self.conv_caam = ConvBatchnormRelu(cfg.sc_ch_dict[args.config]['chanels'][2],cfg.sc_ch_dict[args.config]['chanels'][1])
+        self.caam = CAAM(feat_in=channels[2], num_classes=channels[2],bin_size =(2,4), norm_layer=nn.BatchNorm2d)
+        self.conv_caam = ConvBatchnormRelu(channels[2],channels[1])
 
-        self.up_1_da = UpConvBlock(cfg.sc_ch_dict[args.config]['chanels'][1],cfg.sc_ch_dict[args.config]['chanels'][0]) # out: Hx4, Wx4
-        self.up_2_da = UpConvBlock(cfg.sc_ch_dict[args.config]['chanels'][0],8) #out: Hx2, Wx2
-        self.out_da = UpConvBlock(8,2,last=True)  
+        self.up_1_da = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
+        self.up_2_da = UpConvBlock(channels[0],8) #out: Hx2, Wx2
+        self.out_da = UpConvBlock(8,2,last=True)
 
-        self.up_1_ll = UpConvBlock(cfg.sc_ch_dict[args.config]['chanels'][1],cfg.sc_ch_dict[args.config]['chanels'][0]) # out: Hx4, Wx4
-        self.up_2_ll = UpConvBlock(cfg.sc_ch_dict[args.config]['chanels'][0],8) #out: Hx2, Wx2
+        self.up_1_ll = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
+        self.up_2_ll = UpConvBlock(channels[0],8) #out: Hx2, Wx2
         self.out_ll = UpConvBlock(8,2,last=True)
 
 
-    def forward(self, input):
+    def forward(self, input: Tensor) -> tuple[Tensor, Tensor]:
         '''
         :param input: RGB image
         :return: transformed feature map
         '''
         out_encoder,inp1,inp2=self.encoder(input)
-        #visualize_feature_map_subset(out_encoder, "outencoder", 128)
 
         out_caam=self.caam(out_encoder)
         out_caam=self.conv_caam(out_caam)
@@ -527,7 +489,3 @@ class TwinLiteNetPlus(nn.Module):
 
 
         return out_da,out_ll
-
-def netParams(model):
-    return np.sum([np.prod(parameter.size()) for parameter in model.parameters()])
-import time

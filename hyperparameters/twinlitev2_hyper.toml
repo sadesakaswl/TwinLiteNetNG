@@ -1,0 +1,28 @@
+# Defaults; --hyp can point to a TOML file with just the keys to override.
+lr = 0.0005
+alpha1 = 0.7
+gamma1 = 1.33333333333
+alpha2 = 0.9
+gamma2 = 1.33333333333
+alpha3 = 0.25
+gamma3 = 2.0
+weight_decay = 0.0005
+momentum = 0.9
+eps = 1e-8
+
+# Augmentation
+degrees = 10
+translate = 0.1
+scale = 0.5
+shear = 0.0
+hgain = 0.015
+sgain = 0.7
+vgain = 0.4
+width_crop = 960
+height_crop = 540
+prob_perspective = 0.5
+prob_hsv = 0.5
+prob_flip = 0.5
+prob_bilateral = 0.1
+prob_gaussian = 0.1
+prob_crop = 0.1

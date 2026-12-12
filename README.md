@@ -5,8 +5,8 @@
 
 
 [![Generic badge](https://img.shields.io/badge/License-MIT-<COLOR>.svg?style=for-the-badge)](https://github.com/chequanghuy/TwinLiteNetPlus/main/LICENSE) 
-[![PyTorch - Version](https://img.shields.io/badge/PYTORCH-1.8-red?style=for-the-badge&logo=pytorch)](https://pytorch.org/get-started/locally/) 
-[![Python - Version](https://img.shields.io/badge/PYTHON-3.8-red?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-torch-red?style=for-the-badge&logo=pytorch)](https://pytorch.org/)
+[![Python - Version](https://img.shields.io/badge/Python-3.14-blue?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/downloads/)
 <br>
 
   [Quang-Huy Che](https://scholar.google.com/citations?user=k7lUdFAAAAAJ&hl=vi&authuser=2), [Duc-Tri Le](https://github.com/DucTriCE?tab=repositories), Minh-Quan Pham, Vinh-Tiep Nguyen, Duc-Khai Lam
@@ -67,20 +67,16 @@ Semantic segmentation is crucial for autonomous driving, particularly for Drivab
 - "--" indicates unavailable values.
 
 
-## Requirement
+## Setup
 
-This codebase has been developed with python version 3..8, PyTorch 1.8.0 and torchvision 0.9.0
-```setup
-pip install torch==1.8.0+cu111 torchvision==0.9.0+cu111 torchaudio==0.8.0 -f https://download.pytorch.org/whl/torch_stable.html
+Install [uv](https://docs.astral.sh/uv/), then run from the project directory:
+
+```sh
+uv sync --locked
+uv run twinlitenetng --help
 ```
-or
-```setup
-conda install pytorch==1.8.0 torchvision==0.9.0 torchaudio==0.8.0 -c pytorch
-```
-See `requirements.txt` for additional dependencies and version requirements.
-```setup
-pip install -r requirements.txt
-```
+
+The project targets Python 3.14 and declares only PyTorch, torchvision, and tqdm as runtime dependencies. The CLI uses CUDA when available and otherwise runs on CPU. To override this, pass `--device cpu`, `--device cuda`, or `--device cuda:0` to a subcommand.
 
 
 ## Pre-trained Model
@@ -88,7 +84,7 @@ You can get the pre-trained model from <a href="https://drive.google.com/drive/f
 
 
 ## Dataset
-For BDD100K: [imgs](https://bdd-data.berkeley.edu/), [drivable_are_annotations](https://drive.google.com/file/d/1xy_DhUZRHR8yrZG3OwTQAHhYTnXn7URv/view?usp=sharing), [lane_line_annotations](https://drive.google.com/file/d/1lDNTPIQj_YLNZVkksKM25CvCHuquJ8AP/view?usp=sharing)
+For BDD100K: [imgs](https://bdd-data.berkeley.edu/), [drivable_area_annotations](https://drive.google.com/file/d/1xy_DhUZRHR8yrZG3OwTQAHhYTnXn7URv/view?usp=sharing), [lane_line_annotations](https://drive.google.com/file/d/1lDNTPIQj_YLNZVkksKM25CvCHuquJ8AP/view?usp=sharing)
 
 We recommend the dataset directory structure to be the following:
 
@@ -98,7 +94,7 @@ We recommend the dataset directory structure to be the following:
 │ ├─images
 │ │ ├─train
 │ │ ├─val
-│ ├─drivable_are_annotations
+│ ├─drivable_area_annotations
 │ │ ├─train
 │ │ ├─val
 │ ├─lane_line_annotations
@@ -106,32 +102,32 @@ We recommend the dataset directory structure to be the following:
 │ │ ├─val
 ```
 
-Update the your dataset path in the `./BDD100K.py`.
+Pass the dataset path with `--data-root` (default: `../bdd100k`). Each photo and its paired PNG annotations must share a filename stem. Single-task training and evaluation read only the selected annotation directory.
 
 ## Training
 
-### Multi-task
-
-```shell
-python train.py --ema --config '{nano/small/medium/large}'
+```sh
+uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --ema
+uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL --ema
 ```
 
-### Single-task
+Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano`, `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
-```shell
-python train_singletask.py --ema --config '{nano/small/medium/large}' --task '{"DA"/"LL"}'  # DA for drivable area, LL for lane line 
+Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training.
+
+## Evaluation and photo inference
+
+```sh
+uv run twinlitenetng eval --data-root /path/to/bdd100k --config nano --weight pretrained/nano.pth
+uv run twinlitenetng infer --config nano --weight pretrained/nano.pth --source inference/images
 ```
 
-## Evaluation
+Use the same `--config` and `--task` as the weights. With `--half`, evaluation or inference uses FP16 on CUDA. Inference accepts a photo, directory, or quoted glob and saves overlays to `inference/output` by default. Supported inputs are JPEG, PNG, WebP, and GIF (first frame). Video and webcam input are not supported without a separate video dependency.
 
-```shell
-python val.py --config '{nano/small/medium/large}' --weight 'pretrained/{nano/small/medium/large}.pth'
-```
+## Tests
 
-## Demo
-
-```shell
-python demo.py --config '{nano/small/medium/large}' --weight 'pretrained/{nano/small/medium/large}.pth' --source 'pretrained/{images/videos}'
+```sh
+uv run --locked python -m unittest discover -s tests -v
 ```
 
 

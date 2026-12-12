@@ -1,0 +1,140 @@
+import math
+import random
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+from torch.utils.data import Dataset
+from torchvision.io import ImageReadMode, decode_image
+from torchvision.transforms.v2 import functional as TF
+
+from .images import PADDING, PHOTO_SUFFIXES, read_photo, resize_image
+from .settings import Hyperparameters, TaskSelection, selected_tasks
+
+LABEL_SIZE = (360, 640)
+PAD_ROWS = 12
+LABEL_DIRS = {"DA": "drivable_area_annotations", "LL": "lane_line_annotations"}
+type Sample = tuple[str, Tensor, tuple[Tensor, ...]]
+
+
+def random_warp(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor, Tensor]:
+    """Apply one sampled affine transform to the photo and every mask."""
+    h, w = image.shape[-2:]
+    angle = math.radians(random.uniform(-hyp.degrees, hyp.degrees))
+    scale = random.uniform(1 - hyp.scale, 1.5 + hyp.scale)
+    cos, sin = scale * math.cos(angle), scale * math.sin(angle)
+    sx, sy = [math.tan(math.radians(random.uniform(-hyp.shear, hyp.shear))) for _ in range(2)]
+    tx = random.uniform(0.5 - hyp.translate, 0.5 + hyp.translate) * w
+    ty = random.uniform(0.5 - hyp.translate, 0.5 + hyp.translate) * h
+    rotation = torch.tensor([[cos, sin], [-sin, cos]])
+    shear = torch.tensor([[1.0, sx], [sy, 1.0]])
+    inverse = torch.linalg.inv(shear @ rotation)
+    y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+    coords = torch.stack((x - tx, y - ty), dim=-1) @ inverse.T
+    grid = (coords + torch.tensor([w / 2 + 0.5, h / 2 + 0.5])) / torch.tensor([w, h]) * 2 - 1
+    grid = grid.unsqueeze(0)
+    data = torch.cat((image.float() - PADDING, masks.float()))
+    warped = F.grid_sample(data[None], grid, mode="bilinear", align_corners=False)[0]
+    photo = (warped[:3] + PADDING).round().clamp_(0, 255).to(torch.uint8)
+    labels = warped[3:].round().clamp_(0, 255).to(masks.dtype)
+    return photo, labels
+
+
+def augment_hsv(image: Tensor, hyp: Hyperparameters) -> Tensor:
+    """Multiply hue, saturation and value independently, as in the original augmentation."""
+    gains = [1 + random.uniform(-gain, gain) for gain in (hyp.hgain, hyp.sgain, hyp.vgain)]
+    rgb = image.float() / 255
+    value, primary = rgb.max(dim=0)
+    chroma = value - rgb.amin(dim=0)
+    r, g, b = rgb.unbind()
+    hue = torch.where(primary == 0, g - b, torch.where(primary == 1, b - r, r - g))
+    hue = ((hue / chroma.clamp_min(1e-8) + 2 * primary) % 6 * gains[0]) % 6
+    saturation = (chroma / value.clamp_min(1e-8) * gains[1]).clamp(0, 1)
+    value = (value * gains[2]).clamp(0, 1)
+    offsets = hue + rgb.new_tensor([5, 3, 1])[:, None, None]
+    weights = torch.minimum(offsets % 6, 4 - offsets % 6).clamp(0, 1)
+    return (value * (1 - saturation * weights) * 255).round().to(torch.uint8)
+
+
+def bilateral_blur(image: Tensor, sigma: float) -> Tensor:
+    """Small edge-preserving blur, using spatial and RGB distances as weights."""
+    rgb = image.float() / 255
+    radius = max(1, math.ceil(2 * sigma))
+    color_variance = rgb.var(unbiased=False).clamp_min(1e-6)
+    h, w = rgb.shape[-2:]
+    padded = F.pad(rgb, (radius,) * 4, mode="replicate")
+    blended = rgb.clone()
+    total = torch.ones_like(rgb[:1])
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            if dx == dy == 0:
+                continue
+            y, x = radius + dy, radius + dx
+            neighbor = padded[:, y:y + h, x:x + w]
+            distance = (neighbor - rgb).square().sum(dim=0, keepdim=True)
+            weight = torch.exp(-distance / (2 * color_variance) - (dx * dx + dy * dy) / (2 * sigma**2))
+            blended.addcmul_(weight, neighbor)
+            total += weight
+    return (blended / total * 255).round().to(torch.uint8)
+
+
+def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor, Tensor]:
+    if random.random() < hyp.prob_perspective:
+        image, masks = random_warp(image, masks, hyp)
+    if random.random() < hyp.prob_hsv:
+        image = augment_hsv(image, hyp)
+    if random.random() < hyp.prob_flip:
+        image, masks = image.flip(-1), masks.flip(-1)
+    if random.random() < hyp.prob_bilateral:
+        image = bilateral_blur(image, random.uniform(0.05, 1))
+    if random.random() < hyp.prob_gaussian:
+        sigma = random.uniform(0.15, 1.3)
+        radius = min(math.ceil(3 * sigma), min(image.shape[-2:]) - 1)
+        if radius:
+            image = TF.gaussian_blur(image, [2 * radius + 1] * 2, [sigma, sigma])
+    if random.random() < hyp.prob_crop:
+        h, w = image.shape[-2:]
+        ch, cw = hyp.height_crop, hyp.width_crop
+        if ch <= h and cw <= w:
+            top, left = random.randint(0, h - ch), random.randint(0, w - cw)
+            image = image[:, top:top + ch, left:left + cw]
+            masks = masks[:, top:top + ch, left:left + cw]
+    return image, masks
+
+
+class BDD100K(Dataset[Sample]):
+    def __init__(self, root: Path, split: str, task: TaskSelection, hyp: Hyperparameters) -> None:
+        directory = root / "images" / split
+        self.paths = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in PHOTO_SUFFIXES)
+        if not self.paths:
+            raise ValueError(f"No photos found in {directory}")
+        self.label_dirs = tuple(root / LABEL_DIRS[head] / split for head in selected_tasks(task))
+        self.hyp = hyp
+        self.training = split == "train"
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, index: int) -> Sample:
+        path = self.paths[index]
+        image = read_photo(path)
+        masks = []
+        for directory in self.label_dirs:
+            label_path = directory / path.with_suffix(".png").name
+            if not label_path.is_file():
+                raise FileNotFoundError(f"Missing annotation: {label_path}")
+            mask = decode_image(str(label_path), mode=ImageReadMode.GRAY)
+            if mask.dtype == torch.uint16:
+                mask = (mask.to(torch.int32) >> 8).to(torch.uint8)
+            masks.append(mask)
+        if self.training:
+            aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in masks])
+            image, aligned = augment(image, aligned, self.hyp)
+            masks = list(aligned.split(1))
+        # BDD100K photos and annotations are 16:9. The original model sees 12
+        # padded rows on each side; the loss and metrics only use the content.
+        image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
+        labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in masks]) > 1
+        targets = tuple(torch.stack((~label, label)).float() for label in labels)
+        return str(path), image, targets
