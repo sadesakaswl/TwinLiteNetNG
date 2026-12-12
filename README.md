@@ -111,7 +111,7 @@ uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --ema
 uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL --ema
 ```
 
-Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano`, `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
+Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano`, `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
 Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training.
 
