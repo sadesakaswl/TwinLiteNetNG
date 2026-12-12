@@ -24,6 +24,7 @@ class Hyperparameters:
     gamma3: float = 2.0
     weight_decay: float = 0.0005
     momentum: float = 0.9
+    muon_momentum: float = 0.95
     eps: float = 1e-8
     degrees: float = 10
     translate: float = 0.1

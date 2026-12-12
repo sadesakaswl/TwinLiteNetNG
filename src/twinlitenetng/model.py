@@ -37,12 +37,12 @@ class GCN(nn.Module):
     def __init__(self, num_node: int, num_channel: int) -> None:
         super(GCN, self).__init__()
         self.conv1 = nn.Conv2d(num_node, num_node, kernel_size=1, bias=False)
-        self.relu = nn.PReLU(num_node)
+        self.act = nn.SiLU()
         self.conv2 = nn.Linear(num_channel, num_channel, bias=False)
     def forward(self, x: Tensor) -> Tensor:
         # x: [B, bin_num_h * bin_num_w, K, C]
         out = self.conv1(x)
-        out = self.relu(out + x)
+        out = self.act(out + x)
         out = self.conv2(out)
         return out
 class CAAM(nn.Module):
@@ -69,10 +69,10 @@ class CAAM(nn.Module):
         self.conv_out = nn.Sequential(
             nn.Conv2d(feat_inner, feat_in, kernel_size=1, bias=False),
             norm_layer(feat_in),
-            nn.PReLU(feat_in)
+            nn.SiLU()
         )
         self.scale = feat_inner ** -0.5
-        self.relu = nn.PReLU(1)
+        self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
         cam = self.conv_cam(x) # [B, K, H, W]
@@ -96,7 +96,7 @@ class CAAM(nn.Module):
         local_feats = torch.matmul(pixel_confidence.transpose(2, 3), x) * bin_confidence # [B, bin_num_h * bin_num_w, K, C]
         local_feats = self.gcn(local_feats) # [B, bin_num_h * bin_num_w, K, C]
         global_feats = self.fuse(local_feats) # [B, 1, K, C]
-        global_feats = self.relu(global_feats).repeat(1, x.shape[1], 1, 1) # [B, bin_num_h * bin_num_w, K, C]
+        global_feats = self.act(global_feats).repeat(1, x.shape[1], 1, 1) # [B, bin_num_h * bin_num_w, K, C]
 
         query = self.proj_query(x) # [B, bin_num_h * bin_num_w, rH * rW, C//2]
         key = self.proj_key(local_feats) # [B, bin_num_h * bin_num_w, K, C//2]
@@ -117,7 +117,7 @@ class CAAM(nn.Module):
 
 class ConvBatchnormRelu(nn.Module):
     '''
-    This class defines the convolution layer with batch normalization and PReLU activation
+    This class defines the convolution layer with batch normalization and SiLU activation
     '''
 
     def __init__(self, nIn: int, nOut: int, kSize: int = 3, stride: int = 1, groups: int = 1, dropout_rate: float = 0.0) -> None:
@@ -132,7 +132,7 @@ class ConvBatchnormRelu(nn.Module):
         padding = int((kSize - 1) / 2)
         self.conv = nn.Conv2d(nIn, nOut, kSize, stride=stride, padding=padding, bias=False, groups=groups)
         self.bn = nn.BatchNorm2d(nOut)
-        self.act = nn.PReLU(nOut)
+        self.act = nn.SiLU()
         self.dropout = nn.Dropout2d(dropout_rate) if dropout_rate > 0 else None
 
     def forward(self, input: Tensor) -> Tensor:
@@ -177,7 +177,7 @@ class DilatedConv(nn.Module):
 
 class BatchnormRelu(nn.Module):
     '''
-        This class groups the batch normalization and PReLU activation
+        This class groups batch normalization and SiLU activation
     '''
     def __init__(self, nOut: int) -> None:
         '''
@@ -186,7 +186,7 @@ class BatchnormRelu(nn.Module):
         super().__init__()
         self.nOut=nOut
         self.bn = nn.BatchNorm2d(nOut, eps=1e-03)
-        self.act = nn.PReLU(nOut)
+        self.act = nn.SiLU()
 
     def forward(self, input: Tensor) -> Tensor:
         '''
@@ -222,7 +222,7 @@ class StrideESP(nn.Module):
         self.d8 = DilatedConv(n, n, 3, 1, 8)
         self.d16 = DilatedConv(n, n, 3, 1, 16)
         self.bn = nn.BatchNorm2d(nOut, eps=1e-3)
-        self.act = nn.PReLU(nOut)
+        self.act = nn.SiLU()
 
     def forward(self, input: Tensor) -> Tensor:
         output1 = self.c1(input)
@@ -380,7 +380,7 @@ class UpSimpleBlock(nn.Module):
         super().__init__()
         self.deconv = nn.ConvTranspose2d(in_channels, out_channels, 2, stride=2, padding=0, output_padding=0, bias=False)
         self.bn = nn.BatchNorm2d(out_channels, eps=1e-03)
-        self.act = nn.PReLU(out_channels)
+        self.act = nn.SiLU()
 
     def forward(self, input: Tensor) -> Tensor:
         output = self.deconv(input)

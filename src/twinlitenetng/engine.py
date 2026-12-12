@@ -128,21 +128,34 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     train_loader = data.loader("train", hyp, device)
     val_loader = data.loader("val", hyp, device)
     criterion = SegmentationLoss(hyp, data.task)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=hyp.lr, betas=(hyp.momentum, 0.999), eps=hyp.eps, weight_decay=hyp.weight_decay,
-    )
+    matrices, other_params = [], []
+    for param in model.parameters():
+        (matrices if param.ndim == 2 else other_params).append(param)
+    optimizers = {
+        "muon": torch.optim.Muon(
+            matrices, lr=hyp.lr, momentum=hyp.muon_momentum, weight_decay=hyp.weight_decay,
+            adjust_lr_fn="match_rms_adamw",
+        ),
+        "adamw": torch.optim.AdamW(
+            other_params, lr=hyp.lr, betas=(hyp.momentum, 0.999), eps=hyp.eps, weight_decay=hyp.weight_decay,
+        ),
+    }
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     ema = ModelEMA(model) if options.ema else None
     start_epoch = 0
     if options.resume is not None:
         checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
-        if not {"epoch", "state_dict", "optimizer"} <= checkpoint.keys():
+        if not {"epoch", "state_dict"} <= checkpoint.keys() or not ("optimizers" in checkpoint or "optimizer" in checkpoint):
             raise ValueError("--resume requires a training checkpoint, not a model weight file")
         start_epoch = checkpoint["epoch"]
         model.load_state_dict(checkpoint["state_dict"])
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        if scaler.is_enabled() and checkpoint.get("scaler"):
-            scaler.load_state_dict(checkpoint["scaler"])
+        if "optimizers" in checkpoint:
+            for name, optimizer in optimizers.items():
+                optimizer.load_state_dict(checkpoint["optimizers"][name])
+            if scaler.is_enabled() and checkpoint.get("scaler"):
+                scaler.load_state_dict(checkpoint["scaler"])
+        else:
+            print("Legacy AdamW checkpoint: resuming with fresh Muon and AdamW optimizer states.")
         if ema is not None:
             ema.model.load_state_dict(checkpoint.get("ema_state_dict") or checkpoint["state_dict"])
             ema.updates = checkpoint.get("updates") or 0
@@ -152,19 +165,22 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
 
     for epoch in range(start_epoch, options.epochs):
         lr = round(hyp.lr * (1 - epoch / options.epochs) ** 1.5, 8)
-        for group in optimizer.param_groups:
-            group["lr"] = lr
+        for optimizer in optimizers.values():
+            for group in optimizer.param_groups:
+                group["lr"] = lr
         print(f"Epoch {epoch + 1}/{options.epochs} | Learning rate: {lr:g}")
         model.train()
         with tqdm(train_loader, disable=not data.verbose, desc="Training") as batches:
             for _, images, targets in batches:
-                optimizer.zero_grad()
+                for optimizer in optimizers.values():
+                    optimizer.zero_grad()
                 output = as_heads(model(prepare_input(images, model)))
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
                 focal, tversky = criterion(output, labels)
                 loss = focal + tversky
                 scaler.scale(loss).backward()
-                scaler.step(optimizer)
+                for optimizer in optimizers.values():
+                    scaler.step(optimizer)
                 scaler.update()
                 if ema is not None:
                     ema.update(model)
@@ -179,7 +195,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
             "state_dict": model.state_dict(),
             "ema_state_dict": ema.model.state_dict() if ema is not None else None,
             "updates": ema.updates if ema is not None else None,
-            "optimizer": optimizer.state_dict(),
+            "optimizers": {name: optimizer.state_dict() for name, optimizer in optimizers.items()},
             "scaler": scaler.state_dict(),
             "lr": lr,
         }, options.save_dir / "checkpoint.pth.tar")

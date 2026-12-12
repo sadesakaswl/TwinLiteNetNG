@@ -79,8 +79,9 @@ uv run twinlitenetng --help
 The project targets Python 3.14 and declares only PyTorch, torchvision, and tqdm as runtime dependencies. The CLI uses CUDA when available and otherwise runs on CPU. To override this, pass `--device cpu`, `--device cuda`, or `--device cuda:0` to a subcommand.
 
 
-## Pre-trained Model
-You can get the pre-trained model from <a href="https://drive.google.com/drive/folders/1EqBzUw0b17aEumZmWYrGZmbx_XJqU-vz?usp=sharing">google</a>.
+## Model weights
+
+This version uses SiLU activations. The [original pretrained weights](https://drive.google.com/drive/folders/1EqBzUw0b17aEumZmWYrGZmbx_XJqU-vz?usp=sharing) and other checkpoints trained with PReLU are not compatible. Train this variant before running evaluation or inference.
 
 
 ## Dataset
@@ -113,7 +114,9 @@ uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL 
 
 Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano`, `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
-Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training.
+Training uses `torch.optim.Muon` for 2D weights and AdamW for parameters Muon does not support, including convolution kernels, biases, and normalization parameters. Both optimizers follow the same learning-rate schedule.
+
+Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training. AdamW-only checkpoints from a matching SiLU model restore the model, epoch, and EMA (if enabled), but start with fresh optimizer states.
 
 ## Evaluation and photo inference
 

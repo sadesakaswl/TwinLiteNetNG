@@ -13,6 +13,8 @@ from twinlitenetng.data import BDD100K, augment_hsv
 from twinlitenetng.engine import load_model, segmentation_metrics
 from twinlitenetng.images import letterbox, read_photo
 from twinlitenetng.inference import infer, overlay, photo_paths
+from twinlitenetng.model import SingleLiteNetPlus, TwinLiteNetPlus
+from twinlitenetng.model_config import MODEL_CONFIGS
 from twinlitenetng.settings import Hyperparameters
 
 
@@ -27,6 +29,14 @@ class BothForeground(nn.Module):
 
 
 class PortTests(unittest.TestCase):
+    def test_model_variants_use_silu(self) -> None:
+        for model_type in (SingleLiteNetPlus, TwinLiteNetPlus):
+            for config in MODEL_CONFIGS:
+                with self.subTest(model=model_type.__name__, config=config):
+                    modules = tuple(model_type(config).modules())
+                    self.assertTrue(any(isinstance(module, nn.SiLU) for module in modules))
+                    self.assertFalse(any(isinstance(module, nn.PReLU) for module in modules))
+
     def test_letterbox_and_overlay_with_asymmetric_padding(self) -> None:
         image = torch.zeros(3, 5, 9, dtype=torch.uint8)
         padded, crop = letterbox(image, 32)
@@ -126,5 +136,15 @@ class PortTests(unittest.TestCase):
             checkpoint = torch.load(model_dir / "checkpoint.pth.tar", weights_only=True)
             self.assertEqual(checkpoint["epoch"], 2)
             self.assertEqual(checkpoint["updates"], 2)
+            self.assertEqual(checkpoint["optimizers"].keys(), {"muon", "adamw"})
+            self.assertEqual(checkpoint["optimizers"]["muon"]["param_groups"][0]["momentum"], 0.95)
+            self.assertEqual(checkpoint["optimizers"]["adamw"]["param_groups"][0]["betas"][0], 0.9)
+            muon_state = checkpoint["optimizers"]["muon"]["state"].values()
+            self.assertTrue(muon_state)
+            self.assertTrue(all(state["momentum_buffer"].ndim == 2 for state in muon_state))
+            adamw_state = checkpoint["optimizers"]["adamw"]["state"].values()
+            self.assertTrue(adamw_state)
+            self.assertTrue(all(state["exp_avg"].ndim != 2 for state in adamw_state))
+            self.assertTrue(all(state["step"].item() == 2 for state in adamw_state))
             model = load_model("nano", "both", model_dir / "checkpoint.pth.tar", torch.device("cpu"), False)
             torch.testing.assert_close(model.state_dict(), checkpoint["ema_state_dict"])
