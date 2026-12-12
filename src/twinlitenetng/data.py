@@ -27,12 +27,23 @@ def random_warp(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Ten
     sx, sy = [math.tan(math.radians(random.uniform(-hyp.shear, hyp.shear))) for _ in range(2)]
     tx = random.uniform(0.5 - hyp.translate, 0.5 + hyp.translate) * w
     ty = random.uniform(0.5 - hyp.translate, 0.5 + hyp.translate) * h
-    rotation = torch.tensor([[cos, sin], [-sin, cos]])
-    shear = torch.tensor([[1.0, sx], [sy, 1.0]])
-    inverse = torch.linalg.inv(shear @ rotation)
-    y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
-    coords = torch.stack((x - tx, y - ty), dim=-1) @ inverse.T
-    grid = (coords + torch.tensor([w / 2 + 0.5, h / 2 + 0.5])) / torch.tensor([w, h]) * 2 - 1
+    y, x = torch.meshgrid(torch.arange(h, device=image.device), torch.arange(w, device=image.device), indexing="ij")
+    if image.is_cuda:
+        # Invert shear @ rotation using the sampled scalars, without copying
+        # constants to CUDA or synchronizing to check a CUDA matrix inverse.
+        a, b = cos - sx * sin, sin + sx * cos
+        c, d = sy * cos - sin, sy * sin + cos
+        inv_det = 1 / (a * d - b * c)
+        dx, dy = x - tx, y - ty
+        gx = (dx * (d * inv_det) - dy * (b * inv_det) + (w / 2 + 0.5)) / w * 2 - 1
+        gy = (dy * (a * inv_det) - dx * (c * inv_det) + (h / 2 + 0.5)) / h * 2 - 1
+        grid = torch.stack((gx, gy), dim=-1)
+    else:
+        rotation = torch.tensor([[cos, sin], [-sin, cos]])
+        shear = torch.tensor([[1.0, sx], [sy, 1.0]])
+        inverse = torch.linalg.inv(shear @ rotation)
+        coords = torch.stack((x - tx, y - ty), dim=-1) @ inverse.T
+        grid = (coords + torch.tensor([w / 2 + 0.5, h / 2 + 0.5])) / torch.tensor([w, h]) * 2 - 1
     grid = grid.unsqueeze(0)
     data = torch.cat((image.float() - PADDING, masks.float()))
     warped = F.grid_sample(data[None], grid, mode="bilinear", align_corners=False)[0]
@@ -52,7 +63,7 @@ def augment_hsv(image: Tensor, hyp: Hyperparameters) -> Tensor:
     hue = ((hue / chroma.clamp_min(1e-8) + 2 * primary) % 6 * gains[0]) % 6
     saturation = (chroma / value.clamp_min(1e-8) * gains[1]).clamp(0, 1)
     value = (value * gains[2]).clamp(0, 1)
-    offsets = hue + rgb.new_tensor([5, 3, 1])[:, None, None]
+    offsets = hue + (5 - 2 * torch.arange(3, device=rgb.device, dtype=rgb.dtype))[:, None, None]
     weights = torch.minimum(offsets % 6, 4 - offsets % 6).clamp(0, 1)
     return (value * (1 - saturation * weights) * 255).round().to(torch.uint8)
 
@@ -103,7 +114,9 @@ def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor,
     return image, masks
 
 
-class BDD100K(Dataset[Sample]):
+class RawBDD100K(Dataset[Sample]):
+    """Decode photos and selected masks on CPU at their native sizes."""
+
     def __init__(self, root: Path, split: str, task: TaskSelection, hyp: Hyperparameters) -> None:
         directory = root / "images" / split
         self.paths = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in PHOTO_SUFFIXES)
@@ -128,13 +141,50 @@ class BDD100K(Dataset[Sample]):
             if mask.dtype == torch.uint16:
                 mask = (mask.to(torch.int32) >> 8).to(torch.uint8)
             masks.append(mask)
-        if self.training:
-            aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in masks])
-            image, aligned = augment(image, aligned, self.hyp)
-            masks = list(aligned.split(1))
-        # BDD100K photos and annotations are 16:9. The original model sees 12
-        # padded rows on each side; the loss and metrics only use the content.
-        image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
-        labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in masks]) > 1
-        targets = tuple(torch.stack((~label, label)).float() for label in labels)
-        return str(path), image, targets
+        return str(path), image, tuple(masks)
+
+
+def _prepare_sample(
+    image: Tensor, masks: tuple[Tensor, ...], hyp: Hyperparameters, training: bool,
+) -> tuple[Tensor, tuple[Tensor, ...]]:
+    if training:
+        aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in masks])
+        image, aligned = augment(image, aligned, hyp)
+        masks = aligned.split(1)
+    # BDD100K photos and annotations are 16:9. The original model sees 12
+    # padded rows on each side; the loss and metrics only use the content.
+    image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
+    labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in masks]) > 1
+    targets = tuple(torch.stack((~label, label)).float() for label in labels)
+    return image, targets
+
+
+class BDD100K(RawBDD100K):
+    def __getitem__(self, index: int) -> Sample:
+        path, image, masks = super().__getitem__(index)
+        image, targets = _prepare_sample(image, masks, self.hyp, self.training)
+        return path, image, targets
+
+
+def collate_raw(batch: list[Sample]) -> list[Sample]:
+    """Keep ragged samples in standard containers for DataLoader pinning."""
+    return batch
+
+
+def prepare_cuda_batch(
+    batch: list[Sample], device: torch.device | str, hyp: Hyperparameters, training: bool,
+) -> tuple[tuple[str, ...], Tensor, tuple[Tensor, ...]]:
+    """Transfer raw samples and preprocess on device in the main process."""
+    device = torch.device(device)
+    paths, images, targets = [], [], []
+    with torch.autocast(device.type, enabled=False):
+        for path, image, masks in batch:
+            image, heads = _prepare_sample(
+                image.to(device, non_blocking=True),
+                tuple(mask.to(device, non_blocking=True) for mask in masks),
+                hyp, training,
+            )
+            paths.append(path)
+            images.append(image)
+            targets.append(heads)
+    return tuple(paths), torch.stack(images), tuple(torch.stack(head) for head in zip(*targets, strict=True))

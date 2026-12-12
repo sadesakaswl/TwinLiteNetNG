@@ -49,6 +49,20 @@ def prepare_input(image: Tensor, model: nn.Module) -> Tensor:
     return image.to(device=param.device, dtype=param.dtype, non_blocking=True).div_(255)
 
 
+class CUDABatches(DataLoader):
+    """Workers decode on CPU; only the main process creates CUDA tensors."""
+
+    def __init__(self, dataset, device: torch.device, hyp: Hyperparameters, training: bool, **kwargs) -> None:
+        super().__init__(dataset, **kwargs)
+        self.device, self.hyp, self.training = device, hyp, training
+
+    def __iter__(self):
+        from .data import prepare_cuda_batch
+
+        for batch in super().__iter__():
+            yield prepare_cuda_batch(batch, self.device, self.hyp, self.training)
+
+
 @dataclass(frozen=True, slots=True)
 class DataOptions:
     root: Path
@@ -57,7 +71,15 @@ class DataOptions:
     task: TaskSelection
     verbose: bool
 
-    def loader(self, split: str, hyp: Hyperparameters, device: torch.device) -> DataLoader:
+    def loader(self, split: str, hyp: Hyperparameters, device: torch.device, *, cuda_transforms: bool = False) -> DataLoader:
+        if cuda_transforms:
+            from .data import RawBDD100K, collate_raw
+
+            return CUDABatches(
+                RawBDD100K(self.root, split, self.task, hyp), device, hyp, split == "train",
+                batch_size=self.batch_size, shuffle=split == "train", num_workers=self.workers,
+                pin_memory=True, collate_fn=collate_raw,
+            )
         return DataLoader(
             BDD100K(self.root, split, self.task, hyp),
             batch_size=self.batch_size,
@@ -76,6 +98,7 @@ class TrainingOptions:
     save_dir: Path
     resume: Path | None
     ema: bool
+    compile: bool = False
 
 
 class ModelEMA:
@@ -88,13 +111,21 @@ class ModelEMA:
         self.updates += 1
         decay = 0.9999 * (1 - math.exp(-self.updates / 2000))
         current = model.state_dict()
-        for key, value in self.model.state_dict().items():
-            if value.is_floating_point():
-                value.mul_(decay).add_(current[key], alpha=1 - decay)
+        pairs = [(value, current[key]) for key, value in self.model.state_dict().items() if value.is_floating_point()]
+        averages, sources = zip(*pairs, strict=True)
+        torch._foreach_mul_(averages, decay)
+        torch._foreach_add_(averages, sources, alpha=1 - decay)
 
 
 def segmentation_metrics(prediction: Tensor, target: Tensor, balanced: bool) -> Tensor:
-    counts = torch.bincount((2 * target + prediction).flatten(), minlength=4).double().reshape(2, 2)
+    # Unlike CUDA bincount, a fixed-size confusion matrix needs no host size query.
+    positive = target.sum()
+    predicted = prediction.sum()
+    true_positive = (target * prediction).sum()
+    counts = torch.stack((
+        target.numel() - positive - predicted + true_positive, predicted - true_positive,
+        positive - true_positive, true_positive,
+    )).double().reshape(2, 2)
     hits = counts.diag()
     actual = counts.sum(dim=1)
     iou = hits / (actual + counts.sum(dim=0) - hits).clamp_min(1)
@@ -107,14 +138,16 @@ def evaluate(model: nn.Module, loader: DataLoader, task: TaskSelection, verbose:
     model.eval()
     tasks = selected_tasks(task)
     # Keep the original batch-weighted metrics so evaluation remains comparable.
-    totals = torch.zeros(len(tasks), 3, dtype=torch.float64)
+    device = next(model.parameters()).device
+    totals = torch.zeros(len(tasks), 3, dtype=torch.float64, device=device)
     seen = 0
     for _, images, targets in tqdm(loader, disable=not verbose, desc="Evaluating"):
         predictions = as_heads(model(prepare_input(images, model)))
         count = images.shape[0]
         for i, (head, prediction, target) in enumerate(zip(tasks, predictions, targets, strict=True)):
-            predicted = prediction[:, :, PAD_ROWS:-PAD_ROWS].argmax(dim=1).cpu()
-            metrics = segmentation_metrics(predicted, target.argmax(dim=1), balanced=head == "LL" or task != "both")
+            predicted = prediction[:, :, PAD_ROWS:-PAD_ROWS].argmax(dim=1)
+            actual = target.to(device, non_blocking=True).argmax(dim=1)
+            metrics = segmentation_metrics(predicted, actual, balanced=head == "LL" or task != "both")
             totals[i] += count * metrics
         seen += count
     for head, (accuracy, iou, miou) in zip(tasks, (totals / seen).tolist(), strict=True):
@@ -126,23 +159,33 @@ def evaluate(model: nn.Module, loader: DataLoader, task: TaskSelection, verbose:
 
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     data, device = options.data, options.device
+    if options.compile and device.type != "cuda":
+        raise ValueError("train --compile requires a CUDA device")
     model = create_model(options.config, data.task, device)
     total_params = sum(p.numel() for p in model.parameters())
-    train_loader = data.loader("train", hyp, device)
-    val_loader = data.loader("val", hyp, device)
-    criterion = SegmentationLoss(hyp, data.task)
+    train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
+    val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
+    from .training import CompiledMuon, CompiledTrainingObjective, TrainingObjective
+
+    objective_type = CompiledTrainingObjective if options.compile else TrainingObjective
+    criterion = SegmentationLoss(hyp, data.task).to(device)
+    objective = objective_type(model, criterion)
+    eager_objective = TrainingObjective(model, criterion)
+    full_batch = min(data.batch_size, len(train_loader.dataset))
     matrices, other_params = [], []
     for param in model.parameters():
         (matrices if param.ndim == 2 else other_params).append(param)
     muon_params = sum(p.numel() for p in matrices)
     print(f"Total network parameters: {total_params:,} | Muon: {muon_params:,} ({muon_params / total_params:.1%})")
+    muon_type = CompiledMuon if options.compile else torch.optim.Muon
     optimizers = {
-        "muon": torch.optim.Muon(
+        "muon": muon_type(
             matrices, lr=hyp.lr, momentum=hyp.muon_momentum, weight_decay=hyp.weight_decay,
             adjust_lr_fn="match_rms_adamw",
         ),
         "adamw": torch.optim.AdamW(
             other_params, lr=hyp.lr, betas=(hyp.momentum, 0.999), eps=hyp.eps, weight_decay=hyp.weight_decay,
+            fused=True if options.compile else None,
         ),
     }
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
@@ -156,7 +199,12 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
         model.load_state_dict(checkpoint["state_dict"])
         if "optimizers" in checkpoint:
             for name, optimizer in optimizers.items():
-                optimizer.load_state_dict(checkpoint["optimizers"][name])
+                saved = checkpoint["optimizers"][name]
+                if name == "adamw":
+                    # load_state_dict chooses the step tensor's device from this flag.
+                    for group in saved["param_groups"]:
+                        group["fused"] = True if options.compile else None
+                optimizer.load_state_dict(saved)
             if scaler.is_enabled() and checkpoint.get("scaler"):
                 scaler.load_state_dict(checkpoint["scaler"])
         else:
@@ -168,21 +216,30 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
         raise ValueError("--max-epochs must exceed the checkpoint's completed epoch count")
     options.save_dir.mkdir(parents=True, exist_ok=True)
 
+    # Keep one scalar address across epochs so Dynamo does not specialize on each LR.
+    muon_lr = torch.tensor(hyp.lr, device=device) if options.compile else None
+
     for epoch in range(start_epoch, options.epochs):
         lr = round(hyp.lr * (1 - epoch / options.epochs) ** 1.5, 8)
-        for optimizer in optimizers.values():
+        if muon_lr is not None:
+            muon_lr.fill_(lr)
+        for name, optimizer in optimizers.items():
             for group in optimizer.param_groups:
-                group["lr"] = lr
+                group["lr"] = muon_lr if name == "muon" and muon_lr is not None else lr
         print(f"Epoch {epoch + 1}/{options.epochs} | Learning rate: {lr:g}")
         model.train()
         with tqdm(train_loader, disable=not data.verbose, desc="Training") as batches:
             for _, images, targets in batches:
                 for optimizer in optimizers.values():
-                    optimizer.zero_grad()
-                output = as_heads(model(prepare_input(images, model)))
+                    optimizer.zero_grad(set_to_none=True)
+                # Do not specialize a second graph or pad samples into BatchNorm.
+                compiled_batch = options.compile and images.shape[0] == full_batch
+                if compiled_batch:
+                    torch.compiler.cudagraph_mark_step_begin()
+                images = images.to(device, non_blocking=True)
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
-                focal, tversky = criterion(output, labels)
-                loss = focal + tversky
+                compute = objective if compiled_batch else eager_objective
+                focal, tversky, loss = compute(images, labels)
                 scaler.scale(loss).backward()
                 for optimizer in optimizers.values():
                     scaler.step(optimizer)
