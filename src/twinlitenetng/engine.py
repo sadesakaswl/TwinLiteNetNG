@@ -24,7 +24,7 @@ def resolve_device(name: str) -> torch.device:
 
 
 def create_model(config: str, task: TaskSelection, device: torch.device) -> nn.Module:
-    model = TwinLiteNetPlus(config) if task == "both" else SingleLiteNetPlus(config)
+    model = TwinLiteNetPlus(config) if task == "both" else SingleLiteNetPlus(config, directional=task == "LL")
     return model.to(device)
 
 
@@ -124,13 +124,15 @@ def evaluate(model: nn.Module, loader: DataLoader, task: TaskSelection, verbose:
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     data, device = options.data, options.device
     model = create_model(options.config, data.task, device)
-    print(f"Total network parameters: {sum(p.numel() for p in model.parameters()):,}")
+    total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device)
     val_loader = data.loader("val", hyp, device)
     criterion = SegmentationLoss(hyp, data.task)
     matrices, other_params = [], []
     for param in model.parameters():
         (matrices if param.ndim == 2 else other_params).append(param)
+    muon_params = sum(p.numel() for p in matrices)
+    print(f"Total network parameters: {total_params:,} | Muon: {muon_params:,} ({muon_params / total_params:.1%})")
     optimizers = {
         "muon": torch.optim.Muon(
             matrices, lr=hyp.lr, momentum=hyp.muon_momentum, weight_decay=hyp.weight_decay,

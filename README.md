@@ -116,6 +116,12 @@ Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit
 
 Training uses `torch.optim.Muon` for 2D weights and AdamW for parameters Muon does not support, including convolution kernels, biases, and normalization parameters. Both optimizers follow the same learning-rate schedule.
 
+For an experimental encoder, use `--config muon-nano`, `muon-small`, `muon-medium`, or `muon-large`. These variants replace repeated ESP blocks at 1/4 and 1/8 resolution with residual depthwise 5×5 convolutions and per-pixel channel MLPs (LayerNorm → Linear → SiLU → Linear). Each stage ends with efficient channel attention (ECA). Stochastic depth increases from 0 to 0.1 within multi-block stages and is disabled for single-block stages.
+
+The decoder projects learned encoder features once for both heads, then uses bilinear upsampling and gated skip fusion. The final depthwise refinement uses a 3×3 kernel for drivable area and a vertical 5×1 kernel for lane lines. Muon updates the hidden linear weights in the encoder, attention, skip projections, and decoder. AdamW updates spatial kernels, gates, normalization, biases, and the 1×1 output classifiers. CAAM uses PyTorch SDPA with `scale=1.0` to preserve the original attention formula across all variants.
+
+Train from scratch and use the same `muon-*` configuration and task for resume, evaluation, and inference. Checkpoints from the encoder-only prototype are not compatible. Validate accuracy and latency on your target device before switching.
+
 Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training. AdamW-only checkpoints from a matching SiLU model restore the model, epoch, and EMA (if enabled), but start with fresh optimizer states.
 
 ## Evaluation and photo inference

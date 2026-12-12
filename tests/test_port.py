@@ -37,6 +37,62 @@ class PortTests(unittest.TestCase):
                     self.assertTrue(any(isinstance(module, nn.SiLU) for module in modules))
                     self.assertFalse(any(isinstance(module, nn.PReLU) for module in modules))
 
+    def test_muon_variant_forward_and_optimizer_step(self) -> None:
+        old_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        self.addCleanup(torch.set_num_threads, old_threads)
+        for model_type, head_count in ((SingleLiteNetPlus, 1), (TwinLiteNetPlus, 2)):
+            with self.subTest(model=model_type.__name__), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(0)
+                image = torch.randn(2, 3, 64, 96)
+                model = model_type("muon-nano")
+                matrices = [p for p in model.parameters() if p.ndim == 2]
+                other_params = [p for p in model.parameters() if p.ndim != 2]
+                muon = torch.optim.Muon(matrices, weight_decay=0, adjust_lr_fn="match_rms_adamw")
+                adamw = torch.optim.AdamW(other_params, weight_decay=0)
+                output = model(image)
+                if head_count == 1:
+                    self.assertIsInstance(output, Tensor)
+                    outputs = (output,)
+                else:
+                    self.assertIsInstance(output, tuple)
+                    outputs = output
+                self.assertEqual(len(outputs), head_count)
+                for logits in outputs:
+                    self.assertEqual(logits.shape, (2, 2, 64, 96))
+                    self.assertTrue(torch.isfinite(logits).all())
+
+                tracked_matrices = {
+                    f"encoder.{name}": p for name, p in model.encoder.named_parameters() if p.ndim == 2
+                }
+                self.assertGreaterEqual(len(tracked_matrices), 4)
+                decoder_names = ("decoder",) if head_count == 1 else ("decoder_da", "decoder_ll")
+                for decoder in decoder_names:
+                    for block in ("coarse", "fine"):
+                        path = f"{decoder}.{block}"
+                        weights = {
+                            f"{path}.{name}": p
+                            for name, p in model.get_submodule(path).named_parameters() if p.ndim == 2
+                        }
+                        self.assertTrue(weights, f"{path} has no hidden Muon matrices")
+                        tracked_matrices.update(weights)
+                before_muon = {name: p.detach().clone() for name, p in tracked_matrices.items()}
+                before_adamw = [p.detach().clone() for p in other_params]
+
+                sum(logits.square().mean() for logits in outputs).backward()
+                muon.step()
+                adamw.step()
+
+                for name, param in tracked_matrices.items():
+                    self.assertIn("momentum_buffer", muon.state.get(param, {}), name)
+                    self.assertTrue(torch.isfinite(param).all(), name)
+                    self.assertFalse(torch.equal(before_muon[name], param), name)
+                self.assertTrue(all(torch.isfinite(p).all() for p in other_params))
+                self.assertTrue(any(
+                    "exp_avg" in adamw.state.get(new, {}) and not torch.equal(old, new)
+                    for old, new in zip(before_adamw, other_params, strict=True)
+                ))
+
     def test_letterbox_and_overlay_with_asymmetric_padding(self) -> None:
         image = torch.zeros(3, 5, 9, dtype=torch.uint8)
         padded, crop = letterbox(image, 32)
@@ -120,20 +176,24 @@ class PortTests(unittest.TestCase):
             ]))
             common = ["--data-root", temp, "--device", "cpu", "--num-workers", "0", "--batch-size", "1"]
             out = root / "models"
-            for task in ("both", "LL"):
-                model_dir = out / task
-                main(["train", *common, "--task", task, "--max-epochs", "1", "--save-dir", str(model_dir), "--hyp", str(hyp), "--ema"])
+            for task, config in (("both", "nano"), ("LL", "nano"), ("both", "muon-nano")):
+                model_dir = out / config / task
+                main(["train", *common, "--task", task, "--config", config, "--max-epochs", "1",
+                      "--save-dir", str(model_dir), "--hyp", str(hyp), "--ema"])
                 weight = model_dir / "model_0.pth"
                 self.assertTrue(weight.is_file())
-                main(["eval", *common, "--task", task, "--weight", str(weight)])
-                photos = root / "overlays" / task
-                main(["infer", "--device", "cpu", "--task", task, "--weight", str(weight), "--img-size", "63",
-                      "--source", str(root / "images" / "val"), "--save-dir", str(photos)])
+                main(["eval", *common, "--task", task, "--config", config, "--weight", str(weight)])
+                photos = root / "overlays" / config / task
+                main(["infer", "--device", "cpu", "--task", task, "--config", config, "--weight", str(weight),
+                      "--img-size", "63", "--source", str(root / "images" / "val"), "--save-dir", str(photos)])
                 self.assertEqual(read_photo(photos / "photo.jpg").shape, (3, 720, 1280))
-            model_dir = out / "both"
-            main(["train", *common, "--max-epochs", "2", "--ema", "--save-dir", str(model_dir),
-                  "--resume", str(model_dir / "checkpoint.pth.tar"), "--hyp", str(hyp)])
-            checkpoint = torch.load(model_dir / "checkpoint.pth.tar", weights_only=True)
+            model_dir = out / "muon-nano" / "both"
+            checkpoint_path = model_dir / "checkpoint.pth.tar"
+            resume_hyp = root / "resume-hyp.toml"
+            resume_hyp.write_text(hyp.read_text() + "\nmuon_momentum = 0.8\n")
+            main(["train", *common, "--config", "muon-nano", "--max-epochs", "2", "--ema",
+                  "--save-dir", str(model_dir), "--resume", str(checkpoint_path), "--hyp", str(resume_hyp)])
+            checkpoint = torch.load(checkpoint_path, weights_only=True)
             self.assertEqual(checkpoint["epoch"], 2)
             self.assertEqual(checkpoint["updates"], 2)
             self.assertEqual(checkpoint["optimizers"].keys(), {"muon", "adamw"})
@@ -146,5 +206,6 @@ class PortTests(unittest.TestCase):
             self.assertTrue(adamw_state)
             self.assertTrue(all(state["exp_avg"].ndim != 2 for state in adamw_state))
             self.assertTrue(all(state["step"].item() == 2 for state in adamw_state))
-            model = load_model("nano", "both", model_dir / "checkpoint.pth.tar", torch.device("cpu"), False)
+            model = load_model("muon-nano", "both", checkpoint_path, torch.device("cpu"), False)
+            self.assertEqual(len(muon_state), sum(p.ndim == 2 for p in model.parameters()))
             torch.testing.assert_close(model.state_dict(), checkpoint["ema_state_dict"])

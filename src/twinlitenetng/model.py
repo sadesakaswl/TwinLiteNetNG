@@ -71,7 +71,6 @@ class CAAM(nn.Module):
             norm_layer(feat_in),
             nn.SiLU()
         )
-        self.scale = feat_inner ** -0.5
         self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -102,11 +101,8 @@ class CAAM(nn.Module):
         key = self.proj_key(local_feats) # [B, bin_num_h * bin_num_w, K, C//2]
         value = self.proj_value(global_feats) # [B, bin_num_h * bin_num_w, K, C//2]
 
-        aff_map = torch.matmul(query, key.transpose(2, 3)) # [B, bin_num_h * bin_num_w, rH * rW, K]
-        aff_map = F.softmax(aff_map, dim=-1)
-        out = torch.matmul(aff_map, value) # [B, bin_num_h * bin_num_w, rH * rW, C]
-
-        out = out.view(B, -1, rH, rW, value.shape[-1]) # [B, bin_num_h * bin_num_w, rH, rW, C]
+        out = F.scaled_dot_product_attention(query, key, value, scale=1.0, dropout_p=0.0)
+        out = out.reshape(B, -1, rH, rW, value.shape[-1]) # [B, bin_num_h * bin_num_w, rH, rW, C//2]
         out = patch_recover(out, self.bin_size) # [B, C, H, W]
 
         out_conv = self.conv_out(out)
@@ -319,6 +315,35 @@ class AvgDownsampler(nn.Module):
         return input
 
 
+class SpatialChannelMixer(nn.Module):
+    """Mix nearby pixels with AdamW and channels with two Muon matrices."""
+
+    def __init__(self, channels: int, *, use_eca: bool = False, drop_path: float = 0.0) -> None:
+        super().__init__()
+        from torchvision.ops import StochasticDepth
+
+        self.spatial = nn.Conv2d(channels, channels, 5, padding=2, groups=channels, bias=False)
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(channels),
+            nn.Linear(channels, 2 * channels, bias=False),
+            nn.SiLU(),
+            nn.Linear(2 * channels, channels, bias=False),
+        )
+
+        self.eca = nn.Conv1d(1, 1, kernel_size=3, padding=1, bias=False) if use_eca else None
+        self.drop_path = StochasticDepth(drop_path, mode="row")
+
+    def forward(self, x: Tensor) -> Tensor:
+        # Linear acts on channels independently at each pixel, not on flattened images.
+        features = self.spatial(x).movedim(1, -1)
+        residual = self.mlp(features).movedim(-1, 1)
+        if self.eca is not None:
+            pooled = residual.mean(dim=(2, 3)).unsqueeze(1)
+            gate = self.eca(pooled).sigmoid().squeeze(1)
+            residual = residual * gate[:, :, None, None]
+        return x + self.drop_path(residual)
+
+
 class Encoder(nn.Module):
     '''
     This class defines the ESPNet-C network in the paper
@@ -335,21 +360,29 @@ class Encoder(nn.Module):
         self.b1 = ConvBatchnormRelu(channels[0] + chanel_img,channels[1])
         self.level2_0 = StrideESP(channels[1], channels[2])
 
-        self.level2 = nn.ModuleList()
-        for i in range(0, model_cfg['p']):
-            self.level2.append(DepthwiseESP(channels[2] , channels[2]))
+        def make_stage(width: int, depth: int) -> nn.ModuleList:
+            if not model_cfg.get("linear_mixer"):
+                return nn.ModuleList(DepthwiseESP(width, width) for _ in range(depth))
+            return nn.ModuleList(
+                SpatialChannelMixer(
+                    width,
+                    use_eca=i == depth - 1,
+                    drop_path=0.1 * i / max(depth - 1, 1),
+                )
+                for i in range(depth)
+            )
+
+        self.level2 = make_stage(channels[2], model_cfg["p"])
         self.b2 = ConvBatchnormRelu(channels[3] + chanel_img,channels[3] + chanel_img)
 
         self.level3_0 = StrideESP(channels[3] + chanel_img, channels[3])
-        self.level3 = nn.ModuleList()
-        for i in range(0, model_cfg['q']):
-            self.level3.append(DepthwiseESP(channels[3] , channels[3]))
+        self.level3 = make_stage(channels[3], model_cfg["q"])
         self.b3 = ConvBatchnormRelu(channels[4],channels[2])
 
-    def forward(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    def forward(self, input: Tensor, *, learned_skips: bool = False) -> tuple[Tensor, Tensor, Tensor]:
         '''
         :param input: Receives the input RGB image
-        :return: the transformed feature map with spatial dimensions 1/8th of the input image
+        :return: 1/8 encoder output, then 1/2 and 1/4 skips (learned or pooled RGB)
         '''
         output0 = self.level1(input)
         inp1 = self.sample1(input)
@@ -373,6 +406,8 @@ class Encoder(nn.Module):
         output2_cat=torch.cat([output2_0, output2], 1)
         out_encoder = self.b3(output2_cat)
 
+        if learned_skips:
+            return out_encoder, output0_cat, output1_cat
         return out_encoder,inp1,inp2
 
 class UpSimpleBlock(nn.Module):
@@ -406,12 +441,62 @@ class UpConvBlock(nn.Module):
         x = self.conv2(x)
         return x
 
+class MuonSkipProjection(nn.Module):
+    """Compress learned encoder taps per pixel, once even for the twin heads."""
+
+    def __init__(self, channels: tuple[int, int, int, int, int]) -> None:
+        super().__init__()
+        self.fine = nn.Linear(channels[1], min(channels[0], 8), bias=False)
+        self.coarse = nn.Linear(channels[3] + CHANNELS, channels[0], bias=False)
+
+    def forward(self, fine: Tensor, coarse: Tensor) -> tuple[Tensor, Tensor]:
+        fine = self.fine(fine.movedim(1, -1)).movedim(-1, 1)
+        coarse = self.coarse(coarse.movedim(1, -1)).movedim(-1, 1)
+        return fine, coarse
+
+
+class MuonUpBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, kernel: tuple[int, int]) -> None:
+        super().__init__()
+        self.mix = nn.Linear(in_channels, out_channels, bias=False)
+        self.spatial = nn.Conv2d(
+            out_channels, out_channels, kernel, padding=(kernel[0] // 2, kernel[1] // 2),
+            groups=out_channels, bias=False,
+        )
+        self.norm = nn.BatchNorm2d(out_channels, eps=1e-03)
+        self.gate_scale = nn.Parameter(torch.zeros(out_channels))
+        self.gate_bias = nn.Parameter(torch.zeros(out_channels))
+
+    def forward(self, x: Tensor, skip: Tensor) -> Tensor:
+        # Narrow the decoder features before upsampling to the skip resolution.
+        x = self.mix(x.movedim(1, -1)).movedim(-1, 1)
+        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        x = F.silu(self.norm(x + self.spatial(x)))
+        gate = torch.sigmoid(x * self.gate_scale[None, :, None, None] + self.gate_bias[None, :, None, None])
+        return x + gate.to(x.dtype) * skip
+
+
+class MuonDecoder(nn.Module):
+    def __init__(self, channels: tuple[int, int, int, int, int], *, directional: bool = False) -> None:
+        super().__init__()
+        fine_width = min(channels[0], 8)
+        self.coarse = MuonUpBlock(channels[1], channels[0], (3, 3))
+        # Give the lane head a vertical bias without adding another spatial pass.
+        self.fine = MuonUpBlock(channels[0], fine_width, (5, 1) if directional else (3, 3))
+        self.classifier = nn.Conv2d(fine_width, 2, 1)
+
+    def forward(self, x: Tensor, fine: Tensor, coarse: Tensor, size: tuple[int, int]) -> Tensor:
+        x = self.fine(self.coarse(x, coarse), fine)
+        logits = self.classifier(x)
+        return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
+
+
 class SingleLiteNetPlus(nn.Module):
     '''
     This class defines the ESPNet network
     '''
 
-    def __init__(self, config: str = "nano") -> None:
+    def __init__(self, config: str = "nano", *, directional: bool = False) -> None:
 
         super().__init__()
         channels = MODEL_CONFIGS[config]["channels"]
@@ -421,9 +506,14 @@ class SingleLiteNetPlus(nn.Module):
         self.caam = CAAM(feat_in=channels[2], num_classes=channels[2],bin_size =(2,4), norm_layer=nn.BatchNorm2d)
         self.conv_caam = ConvBatchnormRelu(channels[2],channels[1])
 
-        self.up_1 = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
-        self.up_2 = UpConvBlock(channels[0],8) #out: Hx2, Wx2
-        self.out = UpConvBlock(8,2,last=True)
+        self.use_muon_decoder = MODEL_CONFIGS[config].get("linear_mixer", False)
+        if self.use_muon_decoder:
+            self.skip_projection = MuonSkipProjection(channels)
+            self.decoder = MuonDecoder(channels, directional=directional)
+        else:
+            self.up_1 = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
+            self.up_2 = UpConvBlock(channels[0],8) #out: Hx2, Wx2
+            self.out = UpConvBlock(8,2,last=True)
 
 
     def forward(self, input: Tensor) -> Tensor:
@@ -431,11 +521,14 @@ class SingleLiteNetPlus(nn.Module):
         :param input: RGB image
         :return: transformed feature map
         '''
-        out_encoder,inp1,inp2=self.encoder(input)
+        out_encoder,inp1,inp2=self.encoder(input, learned_skips=self.use_muon_decoder)
 
         out_caam=self.caam(out_encoder)
         out_caam=self.conv_caam(out_caam)
 
+        if self.use_muon_decoder:
+            fine, coarse = self.skip_projection(inp1, inp2)
+            return self.decoder(out_caam, fine, coarse, (input.size(-2), input.size(-1)))
 
         out=self.up_1(out_caam,inp2)
         out=self.up_2(out,inp1)
@@ -460,13 +553,19 @@ class TwinLiteNetPlus(nn.Module):
         self.caam = CAAM(feat_in=channels[2], num_classes=channels[2],bin_size =(2,4), norm_layer=nn.BatchNorm2d)
         self.conv_caam = ConvBatchnormRelu(channels[2],channels[1])
 
-        self.up_1_da = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
-        self.up_2_da = UpConvBlock(channels[0],8) #out: Hx2, Wx2
-        self.out_da = UpConvBlock(8,2,last=True)
+        self.use_muon_decoder = MODEL_CONFIGS[config].get("linear_mixer", False)
+        if self.use_muon_decoder:
+            self.skip_projection = MuonSkipProjection(channels)
+            self.decoder_da = MuonDecoder(channels)
+            self.decoder_ll = MuonDecoder(channels, directional=True)
+        else:
+            self.up_1_da = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
+            self.up_2_da = UpConvBlock(channels[0],8) #out: Hx2, Wx2
+            self.out_da = UpConvBlock(8,2,last=True)
 
-        self.up_1_ll = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
-        self.up_2_ll = UpConvBlock(channels[0],8) #out: Hx2, Wx2
-        self.out_ll = UpConvBlock(8,2,last=True)
+            self.up_1_ll = UpConvBlock(channels[1],channels[0]) # out: Hx4, Wx4
+            self.up_2_ll = UpConvBlock(channels[0],8) #out: Hx2, Wx2
+            self.out_ll = UpConvBlock(8,2,last=True)
 
 
     def forward(self, input: Tensor) -> tuple[Tensor, Tensor]:
@@ -474,10 +573,15 @@ class TwinLiteNetPlus(nn.Module):
         :param input: RGB image
         :return: transformed feature map
         '''
-        out_encoder,inp1,inp2=self.encoder(input)
+        out_encoder,inp1,inp2=self.encoder(input, learned_skips=self.use_muon_decoder)
 
         out_caam=self.caam(out_encoder)
         out_caam=self.conv_caam(out_caam)
+
+        if self.use_muon_decoder:
+            fine, coarse = self.skip_projection(inp1, inp2)
+            size = (input.size(-2), input.size(-1))
+            return self.decoder_da(out_caam, fine, coarse, size), self.decoder_ll(out_caam, fine, coarse, size)
 
         out_da=self.up_1_da(out_caam,inp2)
         out_da=self.up_2_da(out_da,inp1)
