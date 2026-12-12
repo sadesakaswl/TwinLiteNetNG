@@ -9,7 +9,19 @@ from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
 
 from .model import MuonUpBlock, SingleLiteNetPlus, SpatialLinear, SwiGLU, TwinLiteNetPlus
 
-__all__ = ["fuse_for_inference"]
+__all__ = ["CompiledInference", "fuse_for_inference"]
+
+
+class CompiledInference(nn.Module):
+    """Compile only the model forward, after optional fusion and dtype conversion."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    @torch.compile(mode="reduce-overhead")
+    def forward(self, x: Tensor) -> Tensor | tuple[Tensor, Tensor]:
+        return self.model(x)
 
 
 def _fold_bn(

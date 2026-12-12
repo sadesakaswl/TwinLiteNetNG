@@ -3,7 +3,8 @@ import unittest
 import torch
 from torch import nn
 
-from twinlitenetng.deploy import fuse_for_inference
+from twinlitenetng.cli import build_parser
+from twinlitenetng.deploy import CompiledInference, fuse_for_inference
 from twinlitenetng.model import SingleLiteNetPlus, TwinLiteNetPlus
 
 
@@ -52,6 +53,24 @@ class DeployTests(unittest.TestCase):
                 original_storage = {value.untyped_storage().data_ptr() for value in current_state.values()}
                 fused_storage = {value.untyped_storage().data_ptr() for value in fused.state_dict().values()}
                 self.assertTrue(original_storage.isdisjoint(fused_storage))
+
+    @torch.inference_mode()
+    def test_compile_is_opt_in_and_wraps_both_output_formats(self) -> None:
+        parser = build_parser()
+        for command in ("eval", "infer"):
+            args = [command, "--weight", "model.pth"]
+            if command == "infer":
+                args.extend(["--source", "photo.jpg"])
+            self.assertFalse(parser.parse_args(args).compile)
+            self.assertTrue(parser.parse_args([*args, "--compile"]).compile)
+
+        # Keep CPU unit tests independent of the platform compiler toolchain.
+        with torch.compiler.set_stance("force_eager"):
+            image = torch.randn(1, 3, 64, 96)
+            for model_type in (SingleLiteNetPlus, TwinLiteNetPlus):
+                model = fuse_for_inference(model_type("muon-nano").eval())
+                wrapped = CompiledInference(model).eval()
+                torch.testing.assert_close(wrapped(image), model(image))
 
     def test_rejects_training_muon_model(self) -> None:
         with self.assertRaises(ValueError):
