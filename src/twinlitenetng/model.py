@@ -315,6 +315,27 @@ class AvgDownsampler(nn.Module):
         return input
 
 
+class SpatialLinear(nn.Module):
+    """Filter spatially (and optionally downsample) before mixing channels per pixel."""
+
+    def __init__(self, in_channels: int, out_channels: int, *, stride: int = 1) -> None:
+        super().__init__()
+        # Use a wider spatial window when replacing the multi-scale ESP downsamplers.
+        kernel_size = 7 if stride == 2 else 3
+        self.spatial = nn.Conv2d(
+            in_channels, in_channels, kernel_size, stride=stride, padding=kernel_size // 2,
+            groups=in_channels, bias=False,
+        )
+        self.mix = nn.Linear(in_channels, out_channels, bias=False)
+        self.norm = nn.BatchNorm2d(out_channels)
+        self.act = nn.SiLU()
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = self.spatial(x)
+        x = self.mix(x.movedim(1, -1)).movedim(-1, 1)
+        return self.act(self.norm(x))
+
+
 class SpatialChannelMixer(nn.Module):
     """Mix nearby pixels with AdamW and channels with two Muon matrices."""
 
@@ -357,11 +378,19 @@ class Encoder(nn.Module):
         self.sample1 = AvgDownsampler(1)
         self.sample2 = AvgDownsampler(2)
 
-        self.b1 = ConvBatchnormRelu(channels[0] + chanel_img,channels[1])
-        self.level2_0 = StrideESP(channels[1], channels[2])
+        linear_mixer = model_cfg.get("linear_mixer", False)
+        fusion = SpatialLinear if linear_mixer else ConvBatchnormRelu
+
+        def downsample(in_channels: int, out_channels: int) -> nn.Module:
+            if linear_mixer:
+                return SpatialLinear(in_channels, out_channels, stride=2)
+            return StrideESP(in_channels, out_channels)
+
+        self.b1 = fusion(channels[0] + chanel_img, channels[1])
+        self.level2_0 = downsample(channels[1], channels[2])
 
         def make_stage(width: int, depth: int) -> nn.ModuleList:
-            if not model_cfg.get("linear_mixer"):
+            if not linear_mixer:
                 return nn.ModuleList(DepthwiseESP(width, width) for _ in range(depth))
             return nn.ModuleList(
                 SpatialChannelMixer(
@@ -373,11 +402,11 @@ class Encoder(nn.Module):
             )
 
         self.level2 = make_stage(channels[2], model_cfg["p"])
-        self.b2 = ConvBatchnormRelu(channels[3] + chanel_img,channels[3] + chanel_img)
+        self.b2 = fusion(channels[3] + chanel_img, channels[3] + chanel_img)
 
-        self.level3_0 = StrideESP(channels[3] + chanel_img, channels[3])
+        self.level3_0 = downsample(channels[3] + chanel_img, channels[3])
         self.level3 = make_stage(channels[3], model_cfg["q"])
-        self.b3 = ConvBatchnormRelu(channels[4],channels[2])
+        self.b3 = fusion(channels[4], channels[2])
 
     def forward(self, input: Tensor, *, learned_skips: bool = False) -> tuple[Tensor, Tensor, Tensor]:
         '''

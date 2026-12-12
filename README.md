@@ -118,9 +118,11 @@ Training uses `torch.optim.Muon` for 2D weights and AdamW for parameters Muon do
 
 For an experimental encoder, use `--config muon-nano`, `muon-small`, `muon-medium`, or `muon-large`. These variants replace repeated ESP blocks at 1/4 and 1/8 resolution with residual depthwise 5×5 convolutions and per-pixel channel MLPs (LayerNorm → Linear → SiLU → Linear). Each stage ends with efficient channel attention (ECA). Stochastic depth increases from 0 to 0.1 within multi-block stages and is disabled for single-block stages.
 
+The Muon encoder uses `SpatialLinear` for its two downsampling steps and three feature fusions. A depthwise kernel (7×7 with stride 2 for downsampling, 3×3 for fusion) runs before the per-pixel linear projection, BatchNorm and SiLU. This trades the multi-scale dilated ESP branches for a single spatial scale. In the dual-head `muon-nano`, Muon updates 9,581 of 16,183 parameters (59.2%). This fraction measures optimizer coverage, not segmentation accuracy.
+
 The decoder projects learned encoder features once for both heads, then uses bilinear upsampling and gated skip fusion. The final depthwise refinement uses a 3×3 kernel for drivable area and a vertical 5×1 kernel for lane lines. Muon updates the hidden linear weights in the encoder, attention, skip projections, and decoder. AdamW updates spatial kernels, gates, normalization, biases, and the 1×1 output classifiers. CAAM uses PyTorch SDPA with `scale=1.0` to preserve the original attention formula across all variants.
 
-Train from scratch and use the same `muon-*` configuration and task for resume, evaluation, and inference. Checkpoints from the encoder-only prototype are not compatible. Validate accuracy and latency on your target device before switching.
+Train from scratch and use the same `muon-*` configuration and task for resume, evaluation, and inference. Earlier `muon-*` checkpoints, including those from `db995a1`, are incompatible with the SpatialLinear encoder. The four baseline architectures are unchanged. Validate accuracy and latency on your target device before switching.
 
 Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training. AdamW-only checkpoints from a matching SiLU model restore the model, epoch, and EMA (if enabled), but start with fresh optimizer states.
 
