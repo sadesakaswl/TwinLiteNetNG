@@ -114,6 +114,18 @@ uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL 
 
 Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano`, `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
+For CUDA training, opt in with `--compile`:
+
+```bash
+uv run twinlitenetng train --data-root /path/to/bdd100k --config muon-nano --device cuda --compile --ema
+```
+
+Workers read and decode images and masks on CPU. The main process transfers pinned samples before resizing, augmentation, padding, and target construction. These transforms run on CUDA per sample, outside the compiled graph, so native sizes and random crops can vary. Random augmentation choices, data loading, optimizer orchestration, logging, and checkpoint I/O still use the host.
+
+`@torch.compile(mode="reduce-overhead")` covers normalization, the network, focal/Tversky losses, and their AOTAutograd backward. The native Muon update is compiled separately without CUDA graph replay to protect backward gradient storage. AdamW uses its fused CUDA implementation. EMA tensor updates and validation metrics stay on device. Training still saves the original model keys and can resume with or without `--compile`.
+
+Compilation and graph capture cost time and memory. The training objective and Muon update each require a full graph (`fullgraph=True`). A short final batch runs the objective and backward eagerly on CUDA instead of specializing another graph, padding, or dropping samples. If the entire dataset is smaller than the requested batch, its actual size is the compiled size. A new training run (including resume) creates a new optimizer and may compile or capture again. Full-resolution transfers can increase pinned memory use; reduce `--num-workers` or `--batch-size` if needed. Avoid `--verbose` when timing because scalar logging synchronizes CUDA. Run `TWIN_TEST_COMPILE=1 uv run python -m unittest discover -s tests` to include the CUDA training/resume integration test.
+
 Training uses `torch.optim.Muon` for 2D weights and AdamW for parameters Muon does not support, including convolution kernels, biases, and normalization parameters. Both optimizers follow the same learning-rate schedule.
 
 For the experimental architecture, use `--config muon-nano`, `muon-small`, `muon-medium`, or `muon-large`. At 1/4 and 1/8 resolution the encoder splits channels across an identity path and depthwise 3×3, 1×7 and 7×1 filters. RMSNorm and a per-pixel SwiGLU mix channels, with learned LayerScale on the residual branch. Each stage ends with efficient channel attention (ECA). Stochastic depth increases from 0 to 0.1 within multi-block stages and is disabled for single-block stages.
