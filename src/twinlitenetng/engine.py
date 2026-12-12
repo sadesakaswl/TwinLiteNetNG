@@ -28,13 +28,21 @@ def create_model(config: str, task: TaskSelection, device: torch.device) -> nn.M
     return model.to(device)
 
 
-def load_model(config: str, task: TaskSelection, weight: Path, device: torch.device, half: bool) -> nn.Module:
+def load_model(
+    config: str, task: TaskSelection, weight: Path, device: torch.device, half: bool, *, fuse: bool = False,
+) -> nn.Module:
     if half and device.type != "cuda":
         raise ValueError("--half requires a CUDA device")
     model = create_model(config, task, device)
     state = torch.load(weight, map_location="cpu", weights_only=True)
     model.load_state_dict(state.get("ema_state_dict") or state.get("state_dict", state))
-    return (model.half() if half else model).eval()
+    model.eval()
+    if fuse:
+        from .deploy import fuse_for_inference
+
+        # Fold running statistics in FP32 before rounding weights to FP16.
+        model = fuse_for_inference(model)
+    return model.half() if half else model
 
 
 def as_heads(output: Tensor | tuple[Tensor, ...]) -> tuple[Tensor, ...]:

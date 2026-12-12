@@ -182,9 +182,10 @@ class PortTests(unittest.TestCase):
                       "--save-dir", str(model_dir), "--hyp", str(hyp), "--ema"])
                 weight = model_dir / "model_0.pth"
                 self.assertTrue(weight.is_file())
-                main(["eval", *common, "--task", task, "--config", config, "--weight", str(weight)])
+                fusion = ["--fuse"] if config.startswith("muon-") else []
+                main(["eval", *common, "--task", task, "--config", config, "--weight", str(weight), *fusion])
                 photos = root / "overlays" / config / task
-                main(["infer", "--device", "cpu", "--task", task, "--config", config, "--weight", str(weight),
+                main(["infer", *fusion, "--device", "cpu", "--task", task, "--config", config, "--weight", str(weight),
                       "--img-size", "63", "--source", str(root / "images" / "val"), "--save-dir", str(photos)])
                 self.assertEqual(read_photo(photos / "photo.jpg").shape, (3, 720, 1280))
             model_dir = out / "muon-nano" / "both"

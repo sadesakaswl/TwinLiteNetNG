@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (evaluation, inference):
         command.add_argument("--weight", type=Path, required=True, help="model weights or training checkpoint")
         command.add_argument("--half", action="store_true", help="run in FP16 (CUDA only)")
+        command.add_argument("--fuse", action="store_true", help="fold inference layers for muon-* models")
 
     training.add_argument("--max-epochs", "--max_epochs", type=positive_int, default=100)
     training.add_argument("--save-dir", "--savedir", type=Path, default=Path("testv3"))
@@ -64,7 +65,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             options = TrainingOptions(args.config, data, device, args.max_epochs, args.save_dir, args.resume, args.ema)
             train(options, Hyperparameters.load(args.hyp))
         else:
-            model = load_model(args.config, args.task, args.weight, device, args.half)
+            model = load_model(args.config, args.task, args.weight, device, args.half, fuse=args.fuse)
             if args.command in {"eval", "val"}:
                 loader = data.loader("val", Hyperparameters(), device)
                 evaluate(model, loader, args.task, args.verbose)

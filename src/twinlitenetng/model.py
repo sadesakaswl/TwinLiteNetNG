@@ -112,11 +112,12 @@ class CAAM(nn.Module):
         global_feats = (
             self.fuse(local_feats.movedim(1, -1)).movedim(-1, 1) if self.linear else self.fuse(local_feats)
         ) # [B, 1, K, C]
-        global_feats = self.act(global_feats).repeat(1, x.shape[1], 1, 1) # [B, bin_num_h * bin_num_w, K, C]
+        global_feats = self.act(global_feats)
 
         query = self.proj_query(x) # [B, bin_num_h * bin_num_w, rH * rW, C//2]
         key = self.proj_key(local_feats) # [B, bin_num_h * bin_num_w, K, C//2]
-        value = self.proj_value(global_feats) # [B, bin_num_h * bin_num_w, K, C//2]
+        # Share values across bins while keeping the last stride at 1 for SDPA.
+        value = self.proj_value(global_feats).expand(-1, x.shape[1], -1, -1) # [B, bin_num_h * bin_num_w, K, C//2]
 
         out = F.scaled_dot_product_attention(query, key, value, scale=1.0, dropout_p=0.0)
         out = out.reshape(B, -1, rH, rW, value.shape[-1]) # [B, bin_num_h * bin_num_w, rH, rW, C//2]
@@ -449,7 +450,7 @@ class Encoder(nn.Module):
         channels = model_cfg["channels"]
         self.level1 = ConvBatchnormRelu(chanel_img, channels[0], stride = 2)
         self.sample1 = AvgDownsampler(1)
-        self.sample2 = AvgDownsampler(2)
+        self.sample2 = AvgDownsampler(1)
 
         linear_mixer = model_cfg.get("linear_mixer", False)
         fusion = SpatialLinear if linear_mixer else ConvBatchnormRelu
@@ -488,7 +489,7 @@ class Encoder(nn.Module):
         '''
         output0 = self.level1(input)
         inp1 = self.sample1(input)
-        inp2 = self.sample2(input)
+        inp2 = self.sample2(inp1)  # Reuse the half-resolution RGB pool.
         output0_cat = self.b1(torch.cat([output0, inp1], 1))
         output1_0 = self.level2_0(output0_cat) # down-sampled
 
@@ -583,7 +584,9 @@ class MuonUpBlock(nn.Module):
         # Narrow the decoder features before upsampling to the skip resolution.
         x = self.mix(x.movedim(1, -1)).movedim(-1, 1)
         x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
-        x = F.silu(self.norm(x + self.spatial(x)))
+        # Deployment folds both the identity tap and BatchNorm into spatial.
+        spatial = self.spatial(x)
+        x = F.silu(spatial if self.norm is None else self.norm(x + spatial))
         if self.linear_fusion:
             skip = skip.movedim(1, -1)
             gate = torch.sigmoid(self.gate(torch.cat((x.movedim(1, -1), skip), dim=-1)))

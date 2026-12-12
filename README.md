@@ -133,6 +133,14 @@ uv run twinlitenetng eval --data-root /path/to/bdd100k --config nano --weight pr
 uv run twinlitenetng infer --config nano --weight pretrained/nano.pth --source inference/images
 ```
 
+For `muon-*` checkpoints, add `--fuse` to `eval` or `infer` to make an inference-only copy after loading weights:
+
+```bash
+uv run twinlitenetng infer --config muon-nano --weight path/to/model.pth --source inference/images --device cuda --half --fuse
+```
+
+Fusion folds fixed BatchNorm statistics into the stem, encoder projections and decoder kernels in FP32 before optional FP16 conversion. Decoder residuals become unit center taps in the depthwise kernels. Stacking the two SwiGLU input matrices saves a projection launch without reducing their arithmetic. Training still uses separate Muon matrices; use the original checkpoint for training or resume, not the fused state. Rounding can change logits slightly. Benchmark on your device: copying and folding add startup cost, especially for single photos.
+
 Use the same `--config` and `--task` as the weights. With `--half`, evaluation or inference uses FP16 on CUDA. Inference accepts a photo, directory, or quoted glob and saves overlays to `inference/output` by default. Supported inputs are JPEG, PNG, WebP, and GIF (first frame). Video and webcam input are not supported without a separate video dependency.
 
 ## Tests
