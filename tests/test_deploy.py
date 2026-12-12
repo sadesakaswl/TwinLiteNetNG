@@ -43,7 +43,8 @@ class DeployTests(unittest.TestCase):
                 self.assertIsNot(fused, model)
                 self.assertTrue(all(not layer.training for layer in fused.modules()))
                 self.assertTrue(all(not layer.training for layer in model.modules()))
-                self.assertLess(sum(isinstance(layer, nn.BatchNorm2d) for layer in fused.modules()), bn_count)
+                self.assertEqual(bn_count, 0)
+                self.assertTrue(any(isinstance(layer, nn.GroupNorm) for layer in fused.modules()))
                 torch.testing.assert_close(fused(x), expected, rtol=1e-4, atol=1e-5)
 
                 current_state = model.state_dict()

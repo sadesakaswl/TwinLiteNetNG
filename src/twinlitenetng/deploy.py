@@ -79,9 +79,15 @@ def fuse_for_inference(model: nn.Module) -> nn.Module:
             # BN sees the mix outputs as channels after movedim, so fold by output row.
             module.mix = _fold_bn(module.mix, module.norm)
             module.norm = nn.Identity()
-        elif isinstance(module, MuonUpBlock) and module.norm is not None:
-            module.spatial = _fold_bn(module.spatial, module.norm, residual=True)
-            module.norm = None
+        elif isinstance(module, MuonUpBlock) and not module.residual_folded:
+            if isinstance(module.norm, nn.BatchNorm2d):
+                module.spatial = _fold_bn(module.spatial, module.norm, residual=True)
+                module.norm = nn.Identity()
+            else:
+                # GroupNorm is input-dependent; only fold the identity tap.
+                kh, kw = module.spatial.kernel_size
+                module.spatial.weight[:, 0, kh // 2, kw // 2].add_(1)
+            module.residual_folded = True
         for name, child in module.named_children():
             if isinstance(child, SwiGLU):
                 setattr(module, name, _FusedSwiGLU(child))

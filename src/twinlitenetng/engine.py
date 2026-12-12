@@ -23,8 +23,13 @@ def resolve_device(name: str) -> torch.device:
     return device
 
 
-def create_model(config: str, task: TaskSelection, device: torch.device) -> nn.Module:
-    model = TwinLiteNetPlus(config) if task == "both" else SingleLiteNetPlus(config, directional=task == "LL")
+def create_model(config: str, task: TaskSelection, device: torch.device, *, state_dict=None) -> nn.Module:
+    # Select the original normalization before constructing EMA and optimizers.
+    legacy = state_dict is not None and "encoder.level1.bn.running_mean" in state_dict
+    if task == "both":
+        model = TwinLiteNetPlus(config, legacy_batchnorm=legacy)
+    else:
+        model = SingleLiteNetPlus(config, directional=task == "LL", legacy_batchnorm=legacy)
     return model.to(device)
 
 
@@ -33,9 +38,10 @@ def load_model(
 ) -> nn.Module:
     if half and device.type != "cuda":
         raise ValueError("--half requires a CUDA device")
-    model = create_model(config, task, device)
     state = torch.load(weight, map_location="cpu", weights_only=True)
-    model.load_state_dict(state.get("ema_state_dict") or state.get("state_dict", state))
+    weights = state.get("ema_state_dict") or state.get("state_dict", state)
+    model = create_model(config, task, device, state_dict=weights)
+    model.load_state_dict(weights)
     model.eval()
     if fuse:
         from .deploy import fuse_for_inference
@@ -166,7 +172,12 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     data, device = options.data, options.device
     if options.compile and device.type != "cuda":
         raise ValueError("train --compile requires a CUDA device")
-    model = create_model(options.config, data.task, device)
+    checkpoint = None
+    if options.resume is not None:
+        checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
+        if not {"epoch", "state_dict"} <= checkpoint.keys() or not ("optimizers" in checkpoint or "optimizer" in checkpoint):
+            raise ValueError("--resume requires a training checkpoint, not a model weight file")
+    model = create_model(options.config, data.task, device, state_dict=checkpoint["state_dict"] if checkpoint else None)
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
     val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
@@ -197,10 +208,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     ema = ModelEMA(model) if options.ema else None
     start_epoch = 0
-    if options.resume is not None:
-        checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
-        if not {"epoch", "state_dict"} <= checkpoint.keys() or not ("optimizers" in checkpoint or "optimizer" in checkpoint):
-            raise ValueError("--resume requires a training checkpoint, not a model weight file")
+    if checkpoint is not None:
         start_epoch = checkpoint["epoch"]
         model.load_state_dict(checkpoint["state_dict"])
         if "optimizers" in checkpoint:
