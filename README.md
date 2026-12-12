@@ -133,6 +133,12 @@ uv run twinlitenetng eval --data-root /path/to/bdd100k --config nano --weight pr
 uv run twinlitenetng infer --config nano --weight pretrained/nano.pth --source inference/images
 ```
 
+For repeated inference with stable input shapes, `--compile` wraps only the model forward in `@torch.compile(mode="reduce-overhead")`. It works with `eval` and `infer`. Compilation is lazy: the first call can take seconds, new shapes may trigger recompilation, and CUDA graphs can use additional memory. Leave it off for one-off photos. For example:
+
+```bash
+uv run twinlitenetng infer --config muon-nano --weight path/to/model.pth --source inference/images --device cuda --half --compile
+```
+
 Use the same `--config` and `--task` as the weights. With `--half`, evaluation or inference uses FP16 on CUDA. Inference accepts a photo, directory, or quoted glob and saves overlays to `inference/output` by default. Supported inputs are JPEG, PNG, WebP, and GIF (first frame). Video and webcam input are not supported without a separate video dependency.
 
 ## Tests
