@@ -208,7 +208,7 @@ class PortTests(unittest.TestCase):
             out = root / "models"
             for task in ("both", "LL"):
                 model_dir = out / "nano" / task
-                main(["train", *common, "--task", task, "--config", "nano", "--max-epochs", "1",
+                main(["train", "--no-tensorboard", *common, "--task", task, "--config", "nano", "--max-epochs", "1",
                       "--save-dir", str(model_dir), "--hyp", str(hyp), "--ema"])
                 weight = model_dir / "model_0.pth"
                 self.assertTrue(weight.is_file())
@@ -221,7 +221,7 @@ class PortTests(unittest.TestCase):
             checkpoint_path = model_dir / "checkpoint.pth.tar"
             resume_hyp = root / "resume-hyp.toml"
             resume_hyp.write_text(hyp.read_text() + "\nmuon_momentum = 0.8\n")
-            main(["train", *common, "--config", "nano", "--max-epochs", "2", "--ema",
+            main(["train", "--no-tensorboard", *common, "--config", "nano", "--max-epochs", "2", "--ema",
                   "--save-dir", str(model_dir), "--resume", str(checkpoint_path), "--hyp", str(resume_hyp)])
             checkpoint = torch.load(checkpoint_path, weights_only=True)
             self.assertEqual(checkpoint["epoch"], 2)

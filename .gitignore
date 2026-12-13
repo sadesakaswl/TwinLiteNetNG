@@ -3,4 +3,6 @@
 *.py[cod]
 /dist/
 /testv3/
+/runs/
+events.out.tfevents.*
 /inference/output/

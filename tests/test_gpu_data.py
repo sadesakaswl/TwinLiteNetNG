@@ -50,15 +50,24 @@ class GPUDataTests(unittest.TestCase):
             for i in range(2, 9):
                 shutil.copyfile(directory / f"{i % 2}.png", directory / f"{i}.png")
         output = self.root / "run"
-        args = ["train", "--compile", "--ema", "--device", "cuda", "--config", "nano",
+        args = ["train", "--device", "cuda", "--config", "nano",
                 "--batch-size", "2", "--num-workers", "0", "--data-root", str(self.root), "--save-dir", str(output)]
         checkpoint = output / "checkpoint.pth.tar"
+        # Alternate sampled and unsampled steps under strict compilation.
+        args.extend(["--tensorboard", str(output / "events"), "--log-interval", "2"])
         with torch._dynamo.config.patch(error_on_recompile=True):
             main([*args, "--max-epochs", "2"])
         # Resume creates a new optimizer instance and can require a new graph.
         main([*args, "--max-epochs", "3", "--resume", str(checkpoint)])
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
         self.assertEqual(state["updates"], 15)
+        self.assertEqual(state["global_step"], 15)
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        events = EventAccumulator(str(output / "events")).Reload()
+        self.assertEqual([e.step for e in events.Scalars("train/loss_mean")], [2, 4, 5, 6, 8, 10, 12, 14, 15])
+        self.assertGreater(events.Scalars("train/vram_reserved_mib")[-1].value, 0)
+        self.assertEqual([e.step for e in events.Scalars("optim/muon/grad_norm")], list(range(2, 16, 2)))
         for name in ("muon", "adamw"):
             self.assertTrue(state["optimizers"][name]["state"])
         self.assertTrue(all(torch.isfinite(value).all() for value in state["state_dict"].values()))
