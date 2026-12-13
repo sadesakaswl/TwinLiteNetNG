@@ -13,6 +13,6 @@ class CompiledInference(nn.Module):
         super().__init__()
         self.model = model
 
-    @torch.compile(mode="reduce-overhead")
+    @torch.compile(mode="default")
     def forward(self, x: Tensor) -> Tensor | tuple[Tensor, Tensor]:
         return self.model(x)

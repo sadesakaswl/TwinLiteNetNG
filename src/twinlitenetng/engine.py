@@ -294,8 +294,6 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             for _, images, targets in batches:
                 # Avoid specializing a second graph for the short final batch.
                 compiled_batch = options.compile and images.shape[0] == full_batch
-                if compiled_batch:
-                    torch.compiler.cudagraph_mark_step_begin()
                 images = images.to(device, non_blocking=True)
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
                 compute = objective if compiled_batch else eager_objective
