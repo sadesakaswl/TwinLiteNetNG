@@ -108,19 +108,25 @@ class TrainingOptions:
 
 
 class ModelEMA:
-    def __init__(self, model: nn.Module) -> None:
+    def __init__(self, model: nn.Module, *, compile: bool = False) -> None:
         self.model = deepcopy(model).eval().requires_grad_(False)
-        self.updates = 0
-
-    @torch.no_grad()
-    def update(self, model: nn.Module) -> None:
-        self.updates += 1
-        decay = 0.9999 * (1 - math.exp(-self.updates / 2000))
+        # state_dict tensors share storage with the modules, including running stats.
         current = model.state_dict()
         pairs = [(value, current[key]) for key, value in self.model.state_dict().items() if value.is_floating_point()]
-        averages, sources = zip(*pairs, strict=True)
-        torch._foreach_mul_(averages, decay)
-        torch._foreach_add_(averages, sources, alpha=1 - decay)
+        self.averages, self.sources = zip(*pairs, strict=True)
+        self.updates = torch.zeros((), dtype=torch.int64, device=self.averages[0].device) if compile else 0
+
+    @torch.no_grad()
+    def update(self) -> None:
+        if isinstance(self.updates, Tensor):
+            from .training import update_ema
+
+            update_ema(self.averages, self.sources, self.updates)
+            return
+        self.updates += 1
+        decay = 0.9999 * (1 - math.exp(-self.updates / 2000))
+        torch._foreach_mul_(self.averages, decay)
+        torch._foreach_add_(self.averages, self.sources, alpha=1 - decay)
 
 
 def segmentation_metrics(prediction: Tensor, target: Tensor, balanced: bool) -> Tensor:
@@ -201,7 +207,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
         ),
     }
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-    ema = ModelEMA(model) if options.ema else None
+    ema = ModelEMA(model, compile=options.compile) if options.ema else None
     start_epoch = 0
     if checkpoint is not None:
         start_epoch = checkpoint["epoch"]
@@ -223,7 +229,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
             print("Legacy AdamW checkpoint: resuming with fresh Muon and AdamW optimizer states.")
         if ema is not None:
             ema.model.load_state_dict(checkpoint.get("ema_state_dict") or checkpoint["state_dict"])
-            ema.updates = checkpoint.get("updates") or 0
+            ema.updates += checkpoint.get("updates") or 0
     if start_epoch >= options.epochs:
         raise ValueError("--max-epochs must exceed the checkpoint's completed epoch count")
     options.save_dir.mkdir(parents=True, exist_ok=True)
@@ -258,7 +264,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
                     scaler.step(optimizer)
                 scaler.update()
                 if ema is not None:
-                    ema.update(model)
+                    ema.update()
                 if data.verbose:
                     batches.set_postfix(focal=focal.item(), tversky=tversky.item(), loss=loss.item())
 
@@ -269,7 +275,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
             "epoch": epoch + 1,
             "state_dict": model.state_dict(),
             "ema_state_dict": ema.model.state_dict() if ema is not None else None,
-            "updates": ema.updates if ema is not None else None,
+            "updates": int(ema.updates) if ema is not None else None,
             "muon_layout": "kernel_rows_v1",
             "optimizers": {name: optimizer.state_dict() for name, optimizer in optimizers.items()},
             "scaler": scaler.state_dict(),

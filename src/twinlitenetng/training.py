@@ -6,6 +6,18 @@ from torch import Tensor, nn
 from .losses import SegmentationLoss
 
 
+@torch.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
+def update_ema(averages: tuple[Tensor, ...], sources: tuple[Tensor, ...], updates: Tensor) -> None:
+    """Update persistent EMA buffers without specializing on the step number."""
+    updates.add_(1)
+    # lerp(old, current, 1 - decay), rearranged to avoid subtracting near 1.
+    weight = 0.0001 + 0.9999 * torch.exp(updates.float() / -2000.0)
+    # Scalar-tensor foreach ops group the small tensors into fewer kernels
+    # than Inductor's per-tensor decomposition of foreach_lerp_ with a list.
+    torch._foreach_mul_(averages, 1.0 - weight)
+    torch._foreach_add_(averages, torch._foreach_mul(sources, weight))
+
+
 def split_parameters(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
     """Keep normalization, LayerScale and additive offsets on AdamW."""
     muon, adamw = [], []
