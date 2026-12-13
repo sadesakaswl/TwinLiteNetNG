@@ -49,9 +49,7 @@ class GCN(nn.Module):
 class CAAM(nn.Module):
     """Class Activation Attention Module."""
 
-    def __init__(
-        self, feat_in: int, num_classes: int, bin_size: tuple[int, int], norm_layer: type[nn.Module],
-    ) -> None:
+    def __init__(self, feat_in: int, num_classes: int, bin_size: tuple[int, int]) -> None:
         super().__init__()
         feat_inner = feat_in // 2
         self.bin_size = bin_size
@@ -64,7 +62,7 @@ class CAAM(nn.Module):
         self.proj_query = nn.Linear(feat_in, feat_inner)
         self.proj_key = nn.Linear(feat_in, feat_inner)
         self.proj_value = nn.Linear(feat_in, feat_inner)
-        self.conv_out = nn.Sequential(nn.Linear(feat_inner, feat_in, bias=False), norm_layer(feat_in), nn.SiLU())
+        self.conv_out = nn.Sequential(nn.Linear(feat_inner, feat_in, bias=False), PixelRMSNorm(feat_in), nn.SiLU())
         self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -116,10 +114,10 @@ class LinearCAAMProjection(nn.Sequential):
 
 
 class Stem(nn.Module):
-    def __init__(self, channels: int, norm: type[nn.Module]) -> None:
+    def __init__(self, channels: int) -> None:
         super().__init__()
         self.conv = nn.Conv2d(CHANNELS, channels, 3, stride=2, padding=1, bias=False)
-        self.bn = norm(channels)
+        self.bn = PixelRMSNorm(channels)  # Keep the stem's state_dict keys stable.
         self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -127,7 +125,7 @@ class Stem(nn.Module):
 
 
 class PixelRMSNorm(nn.RMSNorm):
-    """Normalize channels per pixel, retaining a learned offset like the old BN."""
+    """Normalize channels per pixel with a learned offset."""
 
     def __init__(self, channels: int, eps: float = 1e-5) -> None:
         super().__init__(channels, eps=eps)
@@ -140,10 +138,8 @@ class PixelRMSNorm(nn.RMSNorm):
 class SpatialLinear(nn.Module):
     """Filter spatially (and optionally downsample) before mixing channels per pixel."""
 
-    def __init__(self, in_channels: int, out_channels: int, *, stride: int = 1,
-                 norm_layer: type[nn.Module] = PixelRMSNorm) -> None:
+    def __init__(self, in_channels: int, out_channels: int, *, stride: int = 1) -> None:
         super().__init__()
-        # Use a wider spatial window when replacing the multi-scale ESP downsamplers.
         if stride == 2:
             self.spatial = nn.Sequential(
                 nn.Conv2d(in_channels, in_channels, (7, 1), stride=(2, 1), padding=(3, 0),
@@ -157,7 +153,7 @@ class SpatialLinear(nn.Module):
                 groups=in_channels, bias=False,
             )
         self.mix = nn.Linear(in_channels, out_channels, bias=False)
-        self.norm = norm_layer(out_channels)
+        self.norm = PixelRMSNorm(out_channels)
         self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -229,16 +225,15 @@ class SpatialChannelMixer(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self, config: str, *, legacy_batchnorm: bool = False) -> None:
+    def __init__(self, config: str) -> None:
         super().__init__()
         model_cfg = MODEL_CONFIGS[config]
         channels = model_cfg["channels"]
-        norm = nn.BatchNorm2d if legacy_batchnorm else PixelRMSNorm
-        self.level1 = Stem(channels[0], norm)
+        self.level1 = Stem(channels[0])
         self.sample1 = nn.AvgPool2d(3, stride=2, padding=1)
         self.sample2 = nn.AvgPool2d(3, stride=2, padding=1)
-        self.b1 = SpatialLinear(channels[0] + CHANNELS, channels[1], norm_layer=norm)
-        self.level2_0 = SpatialLinear(channels[1], channels[2], stride=2, norm_layer=norm)
+        self.b1 = SpatialLinear(channels[0] + CHANNELS, channels[1])
+        self.level2_0 = SpatialLinear(channels[1], channels[2], stride=2)
 
         def make_stage(width: int, depth: int) -> nn.ModuleList:
             return nn.ModuleList(
@@ -252,10 +247,10 @@ class Encoder(nn.Module):
 
         self.level2 = make_stage(channels[2], model_cfg["p"])
         coarse_width = channels[3] + CHANNELS
-        self.b2 = SpatialLinear(coarse_width, coarse_width, norm_layer=norm)
-        self.level3_0 = SpatialLinear(coarse_width, channels[3], stride=2, norm_layer=norm)
+        self.b2 = SpatialLinear(coarse_width, coarse_width)
+        self.level3_0 = SpatialLinear(coarse_width, channels[3], stride=2)
         self.level3 = make_stage(channels[3], model_cfg["q"])
-        self.b3 = SpatialLinear(channels[4], channels[2], norm_layer=norm)
+        self.b3 = SpatialLinear(channels[4], channels[2])
 
     def forward(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """Return 1/8 encoder features and learned 1/2 and 1/4 skips."""
@@ -324,25 +319,13 @@ class MuonUpBlock(nn.Module):
 
 
 class MuonDecoder(nn.Module):
-    def __init__(self, channels: tuple[int, int, int, int, int], *, directional: bool = False,
-                 legacy_batchnorm: bool = False) -> None:
+    def __init__(self, channels: tuple[int, int, int, int, int], *, directional: bool = False) -> None:
         super().__init__()
         fine_width = min(channels[0], 8)
         self.coarse = MuonUpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
         # Give the lane head a vertical bias without adding another spatial pass.
         self.fine = MuonUpBlock(channels[0], fine_width, (5, 1) if directional else (3, 3))
-        if legacy_batchnorm:
-            for block in (self.coarse, self.fine):
-                block.norm = nn.BatchNorm2d(block.spatial.out_channels, eps=1e-3)
         self.classifier = nn.Linear(fine_width, 2)
-
-    def _load_from_state_dict(self, state_dict, prefix, *args):
-        # Old checkpoints stored this per-pixel projection as a 1x1 Conv2d.
-        key = prefix + "classifier.weight"
-        weight = state_dict.get(key)
-        if weight is not None and weight.shape == (*self.classifier.weight.shape, 1, 1):
-            state_dict[key] = weight.flatten(1)
-        super()._load_from_state_dict(state_dict, prefix, *args)
 
     def forward(self, x: Tensor, fine: Tensor, coarse: Tensor, size: tuple[int, int]) -> Tensor:
         x = self.fine(self.coarse(x, coarse), fine)
@@ -351,12 +334,12 @@ class MuonDecoder(nn.Module):
 
 
 class _LiteNetBase(nn.Module):
-    def __init__(self, config: str, *, legacy_batchnorm: bool) -> None:
+    def __init__(self, config: str) -> None:
         super().__init__()
         self.channels = MODEL_CONFIGS[config]["channels"]
         width = self.channels[2]
-        self.encoder = Encoder(config, legacy_batchnorm=legacy_batchnorm)
-        self.caam = CAAM(width, width, (2, 4), nn.BatchNorm2d if legacy_batchnorm else PixelRMSNorm)
+        self.encoder = Encoder(config)
+        self.caam = CAAM(width, width, (2, 4))
         self.conv_caam = LinearCAAMProjection(width, self.channels[1])
         self.skip_projection = MuonSkipProjection(self.channels)
 
@@ -368,9 +351,9 @@ class _LiteNetBase(nn.Module):
 
 
 class SingleLiteNetPlus(_LiteNetBase):
-    def __init__(self, config: str = "nano", *, directional: bool = False, legacy_batchnorm: bool = False) -> None:
-        super().__init__(config, legacy_batchnorm=legacy_batchnorm)
-        self.decoder = MuonDecoder(self.channels, directional=directional, legacy_batchnorm=legacy_batchnorm)
+    def __init__(self, config: str = "nano", *, directional: bool = False) -> None:
+        super().__init__(config)
+        self.decoder = MuonDecoder(self.channels, directional=directional)
 
     def forward(self, input: Tensor) -> Tensor:
         features, fine, coarse = self._features(input)
@@ -378,10 +361,10 @@ class SingleLiteNetPlus(_LiteNetBase):
 
 
 class TwinLiteNetPlus(_LiteNetBase):
-    def __init__(self, config: str = "nano", *, legacy_batchnorm: bool = False) -> None:
-        super().__init__(config, legacy_batchnorm=legacy_batchnorm)
-        self.decoder_da = MuonDecoder(self.channels, legacy_batchnorm=legacy_batchnorm)
-        self.decoder_ll = MuonDecoder(self.channels, directional=True, legacy_batchnorm=legacy_batchnorm)
+    def __init__(self, config: str = "nano") -> None:
+        super().__init__(config)
+        self.decoder_da = MuonDecoder(self.channels)
+        self.decoder_ll = MuonDecoder(self.channels, directional=True)
 
     def forward(self, input: Tensor) -> tuple[Tensor, Tensor]:
         features, fine, coarse = self._features(input)

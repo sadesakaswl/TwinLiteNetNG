@@ -27,28 +27,10 @@ def split_parameters(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Para
                 continue
             # gate_scale is a learned sigmoid slope, not a residual LayerScale.
             matrix = name == "gate_scale" or (name == "weight" and isinstance(
-                module, (nn.Linear, nn.Conv1d, nn.Conv2d, nn.ConvTranspose2d)
+                module, (nn.Linear, nn.Conv1d, nn.Conv2d)
             ))
             (muon if matrix else adamw).append(param)
     return muon, adamw
-
-
-def migrate_optimizer_states(checkpoint, model, matrices, other_params) -> None:
-    """Reindex the old rank-based groups; never reinterpret Adam moments as Muon momentum."""
-    old = {"muon": [], "adamw": []}
-    for name, param in model.named_parameters():
-        # Use the saved shape: legacy classifier kernels were four-dimensional.
-        group = "muon" if checkpoint["state_dict"][name].ndim == 2 else "adamw"
-        old[group].append(param)
-    for name, params in (("muon", matrices), ("adamw", other_params)):
-        saved = checkpoint["optimizers"][name]
-        group, = saved["param_groups"]
-        previous = dict(zip(old[name], group["params"], strict=True))
-        saved["state"] = {
-            i: saved["state"][previous[p]] for i, p in enumerate(params)
-            if p in previous and previous[p] in saved["state"]
-        }
-        group["params"] = list(range(len(params)))
 
 
 class MatrixMuon(torch.optim.Muon):
@@ -61,7 +43,7 @@ class MatrixMuon(torch.optim.Muon):
             if param.ndim == 2:
                 matrices.append(param)
                 continue
-            # A row is one filter (one input channel for transposed convolution).
+            # A row is one filter.
             # view, not reshape: never silently optimize a copy of the weights.
             matrix = param.detach().view(param.shape[0], -1)
             matrices.append(matrix)

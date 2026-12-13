@@ -175,6 +175,19 @@ class PortTests(unittest.TestCase):
             _, _, (target,) = BDD100K(root, "val", "LL", Hyperparameters())[0]
             torch.testing.assert_close(target[1].bool(), mask[0].bool())
 
+    def test_resume_rejects_adamw_only_checkpoint(self) -> None:
+        model = TwinLiteNetPlus("nano")
+        optimizer = torch.optim.AdamW(model.parameters())
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "adamw_only.pth.tar"
+            torch.save({"epoch": 1, "state_dict": model.state_dict(), "optimizer": optimizer.state_dict()}, path)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                main(["train", "--no-tensorboard", "--device", "cpu", "--config", "nano",
+                      "--data-root", temp, "--resume", str(path)])
+            self.assertEqual(error.exception.code, 1)
+            self.assertIn("--resume requires a training checkpoint with Muon and AdamW optimizer states", stderr.getvalue())
+
     def test_training_evaluation_and_inference_on_cpu(self) -> None:
         old_threads = torch.get_num_threads()
         torch.set_num_threads(1)
@@ -226,6 +239,7 @@ class PortTests(unittest.TestCase):
             checkpoint = torch.load(checkpoint_path, weights_only=True)
             self.assertEqual(checkpoint["epoch"], 2)
             self.assertEqual(checkpoint["updates"], 2)
+            self.assertEqual(checkpoint["muon_layout"], "kernel_rows_v1")
             self.assertEqual(checkpoint["optimizers"].keys(), {"muon", "adamw"})
             self.assertEqual(checkpoint["optimizers"]["muon"]["param_groups"][0]["momentum"], 0.95)
             self.assertEqual(checkpoint["optimizers"]["adamw"]["param_groups"][0]["betas"][0], 0.9)
