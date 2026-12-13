@@ -27,6 +27,6 @@ class DeployTests(unittest.TestCase):
         with torch.compiler.set_stance("force_eager"):
             image = torch.randn(1, 3, 64, 96)
             for model_type in (SingleLiteNetPlus, TwinLiteNetPlus):
-                model = model_type("muon-nano").eval()
+                model = model_type("nano").eval()
                 wrapped = CompiledInference(model).eval()
                 torch.testing.assert_close(wrapped(image), model(image))

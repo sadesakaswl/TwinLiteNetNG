@@ -39,7 +39,7 @@ class GPUDataTests(unittest.TestCase):
             from twinlitenetng.engine import DataOptions, TrainingOptions, train
 
             data = DataOptions(self.root, 1, 0, "both", False)
-            train(TrainingOptions("muon-nano", data, torch.device("cpu"), 1, self.root, None, False, True), self.hyp)
+            train(TrainingOptions("nano", data, torch.device("cpu"), 1, self.root, None, False, True), self.hyp)
 
     @unittest.skipUnless(torch.cuda.is_available() and os.getenv("TWIN_TEST_COMPILE") == "1", "slow CUDA compile test")
     def test_compiled_training_resume(self) -> None:
@@ -50,7 +50,7 @@ class GPUDataTests(unittest.TestCase):
             for i in range(2, 9):
                 shutil.copyfile(directory / f"{i % 2}.png", directory / f"{i}.png")
         output = self.root / "run"
-        args = ["train", "--compile", "--ema", "--device", "cuda", "--config", "muon-nano",
+        args = ["train", "--compile", "--ema", "--device", "cuda", "--config", "nano",
                 "--batch-size", "2", "--num-workers", "0", "--data-root", str(self.root), "--save-dir", str(output)]
         checkpoint = output / "checkpoint.pth.tar"
         with torch._dynamo.config.patch(error_on_recompile=True):

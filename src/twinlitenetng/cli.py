@@ -30,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     inference = commands.add_parser("infer", aliases=["demo"], help="save segmentation overlays for photos")
 
     for command in (training, evaluation, inference):
-        command.add_argument("--config", choices=tuple(MODEL_CONFIGS), default="nano", help="model size (default: nano)")
+        command.add_argument("--config", choices=tuple(MODEL_CONFIGS), default="nano", help="Muon model size (default: nano)")
         command.add_argument("--task", choices=TASKS, default="both", help="DA: drivable area; LL: lane lines (default: both)")
         command.add_argument("--device", default="auto", help="auto (default), cpu, cuda, or cuda:N")
     for command in (training, evaluation):

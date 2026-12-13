@@ -4,43 +4,36 @@ import torch
 from torch import nn
 
 from twinlitenetng.model import (
-    ConvBatchnormRelu,
-    DepthwiseESP,
     Encoder,
     SpatialChannelMixer,
     SpatialLinear,
-    StrideESP,
     TwinLiteNetPlus,
 )
 from twinlitenetng.model_config import MODEL_CONFIGS
 
 
 class MuonEncoderTests(unittest.TestCase):
-    def test_only_muon_variants_replace_encoder_downsamplers_and_fusions(self) -> None:
+    def test_all_sizes_use_muon_encoder_downsamplers_and_fusions(self) -> None:
         for config in MODEL_CONFIGS:
             with self.subTest(config=config):
                 encoder = Encoder(config)
-                muon = config.startswith("muon-")
-                for block in (encoder.b1, encoder.b2, encoder.b3):
-                    self.assertIsInstance(block, SpatialLinear if muon else ConvBatchnormRelu)
-                    if muon:
-                        self.assert_depthwise(block.spatial, (3, 3), (1, 1), (1, 1))
-                for block in (encoder.level2_0, encoder.level3_0):
-                    self.assertIsInstance(block, SpatialLinear if muon else StrideESP)
-                    if muon:
-                        vertical, horizontal = block.spatial
-                        self.assert_depthwise(vertical, (7, 1), (2, 1), (3, 0))
-                        self.assert_depthwise(horizontal, (1, 7), (1, 2), (0, 3))
+                fusions = (encoder.b1, encoder.b2, encoder.b3)
+                downsamplers = (encoder.level2_0, encoder.level3_0)
+                for block in (*fusions, *downsamplers):
+                    self.assertIsInstance(block, SpatialLinear)
+                    self.assertIsInstance(block.mix, nn.Linear)
+                    self.assertIsInstance(block.act, nn.SiLU)
+                for block in fusions:
+                    self.assert_depthwise(block.spatial, (3, 3), (1, 1), (1, 1))
+                for block in downsamplers:
+                    vertical, horizontal = block.spatial
+                    self.assert_depthwise(vertical, (7, 1), (2, 1), (3, 0))
+                    self.assert_depthwise(horizontal, (1, 7), (1, 2), (0, 3))
                 for stage in (encoder.level2, encoder.level3):
                     for block in stage:
-                        self.assertIsInstance(block, SpatialChannelMixer if muon else DepthwiseESP)
-                    if muon:
-                        self.assertTrue(all(block.eca is None for block in stage[:-1]))
-                        self.assertIsInstance(stage[-1].eca, nn.Conv1d)
-                if muon:
-                    for block in (encoder.b1, encoder.b2, encoder.b3, encoder.level2_0, encoder.level3_0):
-                        self.assertIsInstance(block.mix, nn.Linear)
-                        self.assertIsInstance(block.act, nn.SiLU)
+                        self.assertIsInstance(block, SpatialChannelMixer)
+                    self.assertTrue(all(block.eca is None for block in stage[:-1]))
+                    self.assertIsInstance(stage[-1].eca, nn.Conv1d)
 
     def assert_depthwise(self, conv, kernel_size, stride, padding) -> None:
         self.assertIsInstance(conv, nn.Conv2d)
@@ -116,7 +109,7 @@ class MuonEncoderTests(unittest.TestCase):
             self.assertTrue(param.grad.abs().sum() > 0)
 
     def test_dual_head_muon_nano_parameter_budget(self) -> None:
-        model = TwinLiteNetPlus("muon-nano")
+        model = TwinLiteNetPlus("nano")
         total = sum(param.numel() for param in model.parameters())
         from twinlitenetng.training import split_parameters
 
@@ -129,10 +122,10 @@ class MuonEncoderTests(unittest.TestCase):
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, old_threads)
 
-        model = TwinLiteNetPlus("muon-nano").eval()
+        model = TwinLiteNetPlus("nano").eval()
         image = torch.randn(1, 3, 63, 95)
         with torch.inference_mode():
-            encoded, fine, coarse = model.encoder(image, learned_skips=True)
+            encoded, fine, coarse = model.encoder(image)
             da, ll = model(image)
 
         self.assertEqual(encoded.shape, (1, 16, 8, 12))
