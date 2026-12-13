@@ -85,9 +85,3 @@ class TrainingObjective(nn.Module):
         focal, tversky = self.criterion(heads, targets)
         # Only the total participates in AOTAutograd's compiled backward.
         return focal.detach(), tversky.detach(), focal + tversky
-
-
-class CompiledTrainingObjective(TrainingObjective):
-    @torch.compile(mode="default", fullgraph=True, dynamic=False)
-    def forward(self, images: Tensor, targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor, Tensor]:
-        return super().forward(images, targets)

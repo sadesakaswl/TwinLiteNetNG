@@ -216,15 +216,11 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
     val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
-    from .training import (
-        CompiledMuon, CompiledTrainingObjective, MatrixMuon, TrainingObjective,
-        split_parameters,
-    )
+    from .training import CompiledMuon, MatrixMuon, TrainingObjective, split_parameters
 
-    objective_type = CompiledTrainingObjective if options.compile else TrainingObjective
     criterion = SegmentationLoss(hyp, data.task).to(device)
-    objective = objective_type(model, criterion)
-    eager_objective = TrainingObjective(model, criterion)
+    objective = TrainingObjective(model, criterion)
+    full_objective = torch.compile(objective, mode="default", fullgraph=True, dynamic=False) if options.compile else objective
     full_batch = min(data.batch_size, len(train_loader.dataset))
     matrices, other_params = split_parameters(model)
     muon_params = sum(p.numel() for p in matrices)
@@ -292,11 +288,10 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             monitor.start_epoch(epoch + 1, lr)
         with tqdm(train_loader, disable=not data.verbose, desc="Training") as batches:
             for _, images, targets in batches:
-                # Avoid specializing a second graph for the short final batch.
-                compiled_batch = options.compile and images.shape[0] == full_batch
                 images = images.to(device, non_blocking=True)
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
-                compute = objective if compiled_batch else eager_objective
+                # Avoid specializing a second graph for the short final batch.
+                compute = full_objective if images.shape[0] == full_batch else objective
                 focal, tversky, loss = compute(images, labels)
                 scaler.scale(loss).backward()
                 optimizers["muon"].prepare_grads()
