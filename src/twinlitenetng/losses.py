@@ -21,6 +21,8 @@ class SegmentationLoss(nn.Module):
         focal_losses, tversky_losses = [], []
         for prediction, target, (alpha, gamma) in zip(logits, targets, self.tversky, strict=True):
             prediction = prediction[:, :, PAD_ROWS:-PAD_ROWS].float()
+            if target.ndim == 3 and target.dtype == torch.bool:
+                target = torch.stack((~target, target), dim=1)
             target = target.float()
             bce = F.binary_cross_entropy_with_logits(prediction, target, reduction="none")
             weight = self.hyp.alpha3 * target + (1 - self.hyp.alpha3) * (1 - target)

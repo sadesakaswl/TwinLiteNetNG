@@ -217,6 +217,7 @@ class RawBDD100K(Dataset[Sample]):
 
 def _prepare_sample(
     image: Tensor, masks: tuple[Tensor, ...], hyp: Hyperparameters, training: bool,
+    *, compact_targets: bool = False,
 ) -> tuple[Tensor, tuple[Tensor, ...]]:
     if training:
         aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in masks])
@@ -226,6 +227,8 @@ def _prepare_sample(
     # padded rows on each side; the loss and metrics only use the content.
     image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
     labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in masks]) > 1
+    if compact_targets:
+        return image, tuple(labels)
     targets = tuple(torch.stack((~label, label)).float() for label in labels)
     return image, targets
 
@@ -244,8 +247,9 @@ def collate_raw(batch: list[Sample]) -> list[Sample]:
 
 def prepare_cuda_batch(
     batch: list[Sample], device: torch.device | str, hyp: Hyperparameters, training: bool,
+    *, compact_targets: bool = False,
 ) -> tuple[tuple[str, ...], Tensor, tuple[Tensor, ...]]:
-    """Transfer raw samples and preprocess on device in the main process."""
+    """Preprocess on device, optionally returning boolean [B, H, W] targets per head."""
     device = torch.device(device)
     paths, images, targets = [], [], []
     with torch.autocast(device.type, enabled=False):
@@ -253,7 +257,7 @@ def prepare_cuda_batch(
             image, heads = _prepare_sample(
                 image.to(device, non_blocking=True),
                 tuple(mask.to(device, non_blocking=True) for mask in masks),
-                hyp, training,
+                hyp, training, compact_targets=compact_targets,
             )
             paths.append(path)
             images.append(image)
