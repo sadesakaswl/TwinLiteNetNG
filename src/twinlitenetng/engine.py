@@ -200,7 +200,13 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
         TrainingObjective, migrate_optimizer_states, split_parameters,
     )
 
-    criterion = SegmentationLoss(hyp, data.task).to(device)
+    loss_type = SegmentationLoss
+    if options.low_vram and torch.version.cuda is not None:
+        # Only the CUDA low-memory path requires Triton. Keep CPU imports portable.
+        from .triton_loss import FusedSegmentationLoss
+
+        loss_type = FusedSegmentationLoss
+    criterion = loss_type(hyp, data.task).to(device)
     eager_objective = TrainingObjective(model, criterion)
     objective = eager_objective
     if options.compile:
