@@ -18,6 +18,34 @@ LABEL_DIRS = {"DA": "drivable_area_annotations", "LL": "lane_line_annotations"}
 type Sample = tuple[str, Tensor, tuple[Tensor, ...]]
 
 
+def _cuda_params(image: Tensor, *values: float) -> Tensor:
+    # Stage sampled values on pinned host memory for a nonblocking upload.
+    return torch.tensor(values, dtype=torch.float32, device="cpu", pin_memory=True).to(
+        image.device, non_blocking=True,
+    )
+
+
+def _sample_warp(image: Tensor, masks: Tensor, grid: Tensor) -> tuple[Tensor, Tensor]:
+    data = torch.cat((image.float() - PADDING, masks.float()))
+    warped = F.grid_sample(data[None], grid[None], mode="bilinear", align_corners=False)[0]
+    photo = (warped[:3] + PADDING).round().clamp_(0, 255).to(torch.uint8)
+    labels = warped[3:].round().clamp_(0, 255).to(masks.dtype)
+    return photo, labels
+
+
+# These kernels run per sample, before the training graph's step boundary.
+# Leave CUDA graph replay off so successive calls can retain each other's outputs.
+@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+def _warp_cuda(image: Tensor, masks: Tensor, params: Tensor) -> tuple[Tensor, Tensor]:
+    h, w = image.shape[-2:]
+    xx, xy, yx, yy, tx, ty = params.unbind()
+    y, x = torch.meshgrid(torch.arange(h, device=image.device), torch.arange(w, device=image.device), indexing="ij")
+    dx, dy = x - tx, y - ty
+    gx = (dx * xx - dy * xy + (w / 2 + 0.5)) / w * 2 - 1
+    gy = (dy * yy - dx * yx + (h / 2 + 0.5)) / h * 2 - 1
+    return _sample_warp(image, masks, torch.stack((gx, gy), dim=-1))
+
+
 def random_warp(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor, Tensor]:
     """Apply one sampled affine transform to the photo and every mask."""
     h, w = image.shape[-2:]
@@ -27,34 +55,36 @@ def random_warp(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Ten
     sx, sy = [math.tan(math.radians(random.uniform(-hyp.shear, hyp.shear))) for _ in range(2)]
     tx = random.uniform(0.5 - hyp.translate, 0.5 + hyp.translate) * w
     ty = random.uniform(0.5 - hyp.translate, 0.5 + hyp.translate) * h
-    y, x = torch.meshgrid(torch.arange(h, device=image.device), torch.arange(w, device=image.device), indexing="ij")
     if image.is_cuda:
-        # Invert shear @ rotation using the sampled scalars, without copying
-        # constants to CUDA or synchronizing to check a CUDA matrix inverse.
+        # Invert shear @ rotation on the host using the sampled scalars.
         a, b = cos - sx * sin, sin + sx * cos
         c, d = sy * cos - sin, sy * sin + cos
         inv_det = 1 / (a * d - b * c)
-        dx, dy = x - tx, y - ty
-        gx = (dx * (d * inv_det) - dy * (b * inv_det) + (w / 2 + 0.5)) / w * 2 - 1
-        gy = (dy * (a * inv_det) - dx * (c * inv_det) + (h / 2 + 0.5)) / h * 2 - 1
-        grid = torch.stack((gx, gy), dim=-1)
-    else:
-        rotation = torch.tensor([[cos, sin], [-sin, cos]])
-        shear = torch.tensor([[1.0, sx], [sy, 1.0]])
-        inverse = torch.linalg.inv(shear @ rotation)
-        coords = torch.stack((x - tx, y - ty), dim=-1) @ inverse.T
-        grid = (coords + torch.tensor([w / 2 + 0.5, h / 2 + 0.5])) / torch.tensor([w, h]) * 2 - 1
-    grid = grid.unsqueeze(0)
-    data = torch.cat((image.float() - PADDING, masks.float()))
-    warped = F.grid_sample(data[None], grid, mode="bilinear", align_corners=False)[0]
-    photo = (warped[:3] + PADDING).round().clamp_(0, 255).to(torch.uint8)
-    labels = warped[3:].round().clamp_(0, 255).to(masks.dtype)
-    return photo, labels
+        params = _cuda_params(image, d * inv_det, b * inv_det, c * inv_det, a * inv_det, tx, ty)
+        return _warp_cuda(image, masks, params)
+    y, x = torch.meshgrid(torch.arange(h, device=image.device), torch.arange(w, device=image.device), indexing="ij")
+    rotation = torch.tensor([[cos, sin], [-sin, cos]])
+    shear = torch.tensor([[1.0, sx], [sy, 1.0]])
+    inverse = torch.linalg.inv(shear @ rotation)
+    coords = torch.stack((x - tx, y - ty), dim=-1) @ inverse.T
+    grid = (coords + torch.tensor([w / 2 + 0.5, h / 2 + 0.5])) / torch.tensor([w, h]) * 2 - 1
+    return _sample_warp(image, masks, grid)
 
 
 def augment_hsv(image: Tensor, hyp: Hyperparameters) -> Tensor:
     """Multiply hue, saturation and value independently, as in the original augmentation."""
     gains = [1 + random.uniform(-gain, gain) for gain in (hyp.hgain, hyp.sgain, hyp.vgain)]
+    if image.is_cuda:
+        return _hsv_cuda(image, _cuda_params(image, *gains))
+    return _adjust_hsv(image, gains)
+
+
+@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+def _hsv_cuda(image: Tensor, gains: Tensor) -> Tensor:
+    return _adjust_hsv(image, gains)
+
+
+def _adjust_hsv(image: Tensor, gains: list[float] | Tensor) -> Tensor:
     rgb = image.float() / 255
     value, primary = rgb.max(dim=0)
     chroma = value - rgb.amin(dim=0)
@@ -70,8 +100,21 @@ def augment_hsv(image: Tensor, hyp: Hyperparameters) -> Tensor:
 
 def bilateral_blur(image: Tensor, sigma: float) -> Tensor:
     """Small edge-preserving blur, using spatial and RGB distances as weights."""
-    rgb = image.float() / 255
     radius = max(1, math.ceil(2 * sigma))
+    return _bilateral(image, 2 * sigma**2, radius)
+
+
+@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+def _bilateral_cuda(image: Tensor, params: Tensor) -> Tensor:
+    spatial_variance, active_radius = params.unbind()
+    # The sampled sigma is at most 1, so a radius-two stencil covers all draws.
+    return _bilateral(image, spatial_variance, 2, active_radius)
+
+
+def _bilateral(
+    image: Tensor, spatial_variance: float | Tensor, radius: int, active_radius: Tensor | None = None,
+) -> Tensor:
+    rgb = image.float() / 255
     color_variance = rgb.var(unbiased=False).clamp_min(1e-6)
     h, w = rgb.shape[-2:]
     padded = F.pad(rgb, (radius,) * 4, mode="replicate")
@@ -84,10 +127,30 @@ def bilateral_blur(image: Tensor, sigma: float) -> Tensor:
             y, x = radius + dy, radius + dx
             neighbor = padded[:, y:y + h, x:x + w]
             distance = (neighbor - rgb).square().sum(dim=0, keepdim=True)
-            weight = torch.exp(-distance / (2 * color_variance) - (dx * dx + dy * dy) / (2 * sigma**2))
+            spatial = (dx * dx + dy * dy) / spatial_variance
+            logits = -distance / (2 * color_variance) - spatial
+            if active_radius is not None:
+                logits = torch.where(active_radius >= max(abs(dx), abs(dy)), logits, -math.inf)
+            weight = torch.exp(logits)
             blended.addcmul_(weight, neighbor)
             total += weight
     return (blended / total * 255).round().to(torch.uint8)
+
+
+@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+def _gaussian_cuda(image: Tensor, params: Tensor) -> Tensor:
+    sigma, active_radius = params.unbind()
+    # ceil(3 * sigma) is at most four; reflect padding also needs radius < H, W.
+    h, w = image.shape[-2:]
+    radius = min(4, h - 1, w - 1)
+    dtype = image.dtype if image.is_floating_point() else torch.float32
+    offsets = torch.arange(-radius, radius + 1, device=image.device, dtype=dtype)
+    logits = -((offsets * (1 / math.sqrt(2.0))) / sigma).square()
+    weights = torch.where(offsets.abs() <= active_radius, logits, -math.inf).softmax(dim=0)
+    kernel = (weights[:, None] * weights).expand(image.shape[0], 1, -1, -1)
+    padded = F.pad(image[None].to(dtype), (radius,) * 4, mode="reflect")
+    blurred = F.conv2d(padded, kernel, groups=image.shape[0])[0]
+    return blurred if image.is_floating_point() else blurred.round().to(image.dtype)
 
 
 def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor, Tensor]:
@@ -95,15 +158,23 @@ def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor,
         image, masks = random_warp(image, masks, hyp)
     if random.random() < hyp.prob_hsv:
         image = augment_hsv(image, hyp)
+    # Flip is a single op per tensor, and crop can stay a pair of views.
     if random.random() < hyp.prob_flip:
         image, masks = image.flip(-1), masks.flip(-1)
     if random.random() < hyp.prob_bilateral:
-        image = bilateral_blur(image, random.uniform(0.05, 1))
+        sigma = random.uniform(0.05, 1)
+        if image.is_cuda:
+            image = _bilateral_cuda(image, _cuda_params(image, 2 * sigma**2, max(1, math.ceil(2 * sigma))))
+        else:
+            image = bilateral_blur(image, sigma)
     if random.random() < hyp.prob_gaussian:
         sigma = random.uniform(0.15, 1.3)
         radius = min(math.ceil(3 * sigma), min(image.shape[-2:]) - 1)
         if radius:
-            image = TF.gaussian_blur(image, [2 * radius + 1] * 2, [sigma, sigma])
+            if image.is_cuda:
+                image = _gaussian_cuda(image, _cuda_params(image, sigma, radius))
+            else:
+                image = TF.gaussian_blur(image, [2 * radius + 1] * 2, [sigma, sigma])
     if random.random() < hyp.prob_crop:
         h, w = image.shape[-2:]
         ch, cw = hyp.height_crop, hyp.width_crop

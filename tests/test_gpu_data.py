@@ -11,10 +11,29 @@ from torchvision.io import write_png
 
 from twinlitenetng.cli import main
 from twinlitenetng.data import BDD100K, RawBDD100K, collate_raw, prepare_cuda_batch
+from twinlitenetng.engine import ModelEMA
 from twinlitenetng.settings import Hyperparameters
 
 
 class GPUDataTests(unittest.TestCase):
+    def test_ema_tensor_schedule_matches_reference(self) -> None:
+        model = torch.nn.BatchNorm2d(3)
+        reference = ModelEMA(model)
+        compiled = ModelEMA(model, compile=True)
+        # The CUDA integration test runs Inductor; verify the schedule separately.
+        with torch.no_grad(), torch.compiler.set_stance("force_eager"):
+            for previous in (0, 1, 2000, 35000):
+                model.weight.add_(0.25)
+                model.running_mean.add_(0.5)
+                model.num_batches_tracked.add_(1)
+                reference.updates = previous
+                compiled.updates.fill_(previous)
+                reference.update()
+                compiled.update()
+                self.assertEqual(int(compiled.updates), previous + 1)
+                torch.testing.assert_close(compiled.model.state_dict(), reference.model.state_dict())
+                self.assertEqual(compiled.model.num_batches_tracked.item(), 0)
+
     def test_compiled_training_requires_cuda(self) -> None:
         with self.assertRaisesRegex(ValueError, "requires a CUDA device"):
             from twinlitenetng.engine import DataOptions, TrainingOptions, train
@@ -135,6 +154,12 @@ class GPUDataTests(unittest.TestCase):
                     torch.cuda.set_sync_debug_mode(sync_mode)
 
                 self.assertEqual(paths, cpu_paths)
+                if training:
+                    # Changing the random warp, gains and blur radii must reuse the kernels.
+                    with torch._dynamo.config.patch(error_on_recompile=True):
+                        for seed in (2, 5, 11):
+                            random.seed(seed)
+                            prepare_cuda_batch(batch, device, self.hyp, training)
                 self.assert_prepared(images, targets, "cuda")
                 # Backend interpolation and rounding can differ at pixel boundaries.
                 torch.testing.assert_close(images.cpu(), cpu_images, atol=1, rtol=0)
