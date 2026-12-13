@@ -41,6 +41,13 @@ class GPUDataTests(unittest.TestCase):
             data = DataOptions(self.root, 1, 0, "both", False)
             train(TrainingOptions("muon-nano", data, torch.device("cpu"), 1, self.root, None, False, True), self.hyp)
 
+    def test_low_vram_requires_cuda(self) -> None:
+        from twinlitenetng.engine import DataOptions, TrainingOptions, train
+
+        data = DataOptions(self.root, 1, 0, "both", False)
+        with self.assertRaisesRegex(ValueError, "--low-vram requires a CUDA device"):
+            train(TrainingOptions("muon-nano", data, torch.device("cpu"), 1, self.root, None, False, low_vram=True), self.hyp)
+
     @unittest.skipUnless(torch.cuda.is_available() and os.getenv("TWIN_TEST_COMPILE") == "1", "slow CUDA compile test")
     def test_compiled_training_resume(self) -> None:
         # Four full batches and one short batch per epoch exercise capture,
@@ -56,9 +63,27 @@ class GPUDataTests(unittest.TestCase):
         with torch._dynamo.config.patch(error_on_recompile=True):
             main([*args, "--max-epochs", "2"])
         # Resume creates a new optimizer instance and can require a new graph.
-        main([*args, "--max-epochs", "3", "--resume", str(checkpoint)])
+        from twinlitenetng.training import LowMemoryTrainingObjective, aot_config
+
+        budget = aot_config.activation_memory_budget
+        modes = []
+
+        def record_precision(module, inputs):
+            if isinstance(module, LowMemoryTrainingObjective):
+                modes.append((inputs[0].device.type, torch.is_autocast_enabled("cuda")))
+
+        args.remove("--compile")  # --low-vram must enable the compiled path itself.
+        with torch.nn.modules.module.register_module_forward_pre_hook(record_precision):
+            main([*args, "--low-vram", "--max-epochs", "3", "--resume", str(checkpoint)])
+        self.assertEqual(aot_config.activation_memory_budget, budget)
+        self.assertEqual(modes, [("cuda", False)] * 4)
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        self.assertEqual(state["scaler"], {})
+        self.assertIsInstance(state["updates"], int)
         self.assertEqual(state["updates"], 15)
+        # Hybrid normalization never accumulates per-batch running statistics.
+        self.assertFalse(any(k.endswith("num_batches_tracked") for k in state["state_dict"]))
+        self.assertTrue(all(torch.isfinite(value).all() for value in state["ema_state_dict"].values()))
         for name in ("muon", "adamw"):
             self.assertTrue(state["optimizers"][name]["state"])
         self.assertTrue(all(torch.isfinite(value).all() for value in state["state_dict"].values()))

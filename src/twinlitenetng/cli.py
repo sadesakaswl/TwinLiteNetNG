@@ -50,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     training.add_argument("--resume", type=Path, help="resume from checkpoint.pth.tar")
     training.add_argument("--ema", action="store_true", help="evaluate and export exponential moving average weights")
     training.add_argument("--compile", action="store_true", help="use CUDA preprocessing and compile training forward, loss and backward")
+    training.add_argument("--low-vram", action="store_true", help="enable compiled FP32 CUDA training without objective graph replay buffers (implies --compile)")
     inference.add_argument("--source", required=True, help="photo, directory, or quoted glob")
     inference.add_argument("--img-size", type=positive_int, default=640, help="resize the longest side before padding (default: 640)")
     inference.add_argument("--save-dir", type=Path, default=Path("inference/output"))
@@ -64,7 +65,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.command in {"train", "eval", "val"}:
             data = DataOptions(args.data_root, args.batch_size, args.num_workers, args.task, args.verbose)
         if args.command == "train":
-            options = TrainingOptions(args.config, data, device, args.max_epochs, args.save_dir, args.resume, args.ema, args.compile)
+            options = TrainingOptions(
+                args.config, data, device, args.max_epochs, args.save_dir, args.resume, args.ema,
+                compile=args.compile, low_vram=args.low_vram,
+            )
             train(options, Hyperparameters.load(args.hyp))
         else:
             model = load_model(args.config, args.task, args.weight, device, args.half, fuse=args.fuse)
