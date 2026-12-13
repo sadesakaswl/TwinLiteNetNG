@@ -2,7 +2,6 @@
 
 import torch
 from torch import Tensor, nn
-from torch._functorch import config as aot_config
 
 from .losses import SegmentationLoss
 
@@ -106,15 +105,6 @@ class TrainingObjective(nn.Module):
         focal, tversky = self.criterion(heads, targets)
         # Only the total participates in AOTAutograd's compiled backward.
         return focal.detach(), tversky.detach(), focal + tversky
-
-
-class LowMemoryTrainingObjective(TrainingObjective):
-    # Scope the budget to AOT partitioning, including generated BatchNorm
-    # buffer copies that a region inside forward would not cover.
-    @aot_config.patch(activation_memory_budget=0.5)
-    @torch.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
-    def forward(self, images: Tensor, targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor, Tensor]:
-        return super().forward(images, targets)
 
 
 class CompiledTrainingObjective(TrainingObjective):
