@@ -5,9 +5,8 @@ from copy import deepcopy
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
 
-from .model import MuonUpBlock, SingleLiteNetPlus, SpatialLinear, SwiGLU, TwinLiteNetPlus
+from .model import MuonUpBlock, SingleLiteNetPlus, SwiGLU, TwinLiteNetPlus
 
 __all__ = ["CompiledInference", "fuse_for_inference"]
 
@@ -22,26 +21,6 @@ class CompiledInference(nn.Module):
     @torch.compile(mode="reduce-overhead")
     def forward(self, x: Tensor) -> Tensor | tuple[Tensor, Tensor]:
         return self.model(x)
-
-
-def _fold_bn(
-    layer: nn.Conv2d | nn.Linear, bn: nn.BatchNorm2d, *, residual: bool = False,
-) -> nn.Conv2d | nn.Linear:
-    dtype = layer.weight.dtype
-    # Fold in float32 for reduced-precision weights, then round the result once.
-    if dtype in (torch.float16, torch.bfloat16):
-        layer.float()
-        bn.float()
-
-    if isinstance(layer, nn.Conv2d):
-        if residual:
-            # The center tap of each depthwise kernel implements the identity.
-            kh, kw = layer.kernel_size
-            layer.weight[:, 0, kh // 2, kw // 2].add_(1)
-        fused = fuse_conv_bn_eval(layer, bn)
-    else:
-        fused = fuse_linear_bn_eval(layer, bn)
-    return fused.to(dtype=dtype)
 
 
 class _FusedSwiGLU(nn.Module):
@@ -69,24 +48,11 @@ def fuse_for_inference(model: nn.Module) -> nn.Module:
         raise ValueError("Inference fusion requires the entire model to be in eval mode")
 
     fused = deepcopy(model)
-    stem = fused.encoder.level1
-    if isinstance(stem.bn, nn.BatchNorm2d):
-        stem.conv = _fold_bn(stem.conv, stem.bn)
-        stem.bn = nn.Identity()
-
     for module in list(fused.modules()):
-        if isinstance(module, SpatialLinear) and isinstance(module.norm, nn.BatchNorm2d):
-            # BN sees the mix outputs as channels after movedim, so fold by output row.
-            module.mix = _fold_bn(module.mix, module.norm)
-            module.norm = nn.Identity()
-        elif isinstance(module, MuonUpBlock) and not module.residual_folded:
-            if isinstance(module.norm, nn.BatchNorm2d):
-                module.spatial = _fold_bn(module.spatial, module.norm, residual=True)
-                module.norm = nn.Identity()
-            else:
-                # GroupNorm is input-dependent; only fold the identity tap.
-                kh, kw = module.spatial.kernel_size
-                module.spatial.weight[:, 0, kh // 2, kw // 2].add_(1)
+        if isinstance(module, MuonUpBlock) and not module.residual_folded:
+            # GroupNorm is input-dependent; only fold the identity tap.
+            kh, kw = module.spatial.kernel_size
+            module.spatial.weight[:, 0, kh // 2, kw // 2].add_(1)
             module.residual_folded = True
         for name, child in module.named_children():
             if isinstance(child, SwiGLU):

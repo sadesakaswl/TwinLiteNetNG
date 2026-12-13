@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from twinlitenetng.model import CAAM, PixelRMSNorm
+from twinlitenetng.model import CAAM
 
 
 class CAAMBroadcastTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class CAAMBroadcastTests(unittest.TestCase):
 
         with torch.random.fork_rng(devices=[]), sdpa_kernel(SDPBackend.MATH):
             torch.random.default_generator.manual_seed(0)
-            broadcast = CAAM(12, 5, (2, 4), PixelRMSNorm).double().eval()
+            broadcast = CAAM(12, 5, (2, 4)).double().eval()
             repeat = deepcopy(broadcast)
             x = torch.randn(2, 12, 6, 12, dtype=torch.float64, requires_grad=True)
             ref_x = x.detach().clone().requires_grad_()

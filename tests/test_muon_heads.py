@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from twinlitenetng.engine import create_model
-from twinlitenetng.model import SingleLiteNetPlus, TwinLiteNetPlus
+from twinlitenetng.model import SingleLiteNetPlus
 from twinlitenetng.training import split_parameters
 
 
@@ -46,13 +46,14 @@ class MuonHeadTests(unittest.TestCase):
                     self.assertIsInstance(head.classifier, nn.Linear)
                     self.assertEqual(head.classifier.out_features, 2)
 
-    def test_load_legacy_convolution_classifier_weights(self) -> None:
-        model = TwinLiteNetPlus("nano")
-        legacy = model.state_dict()
-        for head in ("decoder_da", "decoder_ll"):
+    def test_strict_load_rejects_convolution_classifier_weights(self) -> None:
+        device = torch.device("cpu")
+        for task, head in (("DA", "decoder"), ("both", "decoder_da"), ("both", "decoder_ll")):
             key = f"{head}.classifier.weight"
-            legacy[key] = legacy[key][:, :, None, None].clone()
-
-        restored = TwinLiteNetPlus("nano")
-        restored.load_state_dict(legacy, strict=True)
-        torch.testing.assert_close(restored.state_dict(), model.state_dict())
+            with self.subTest(task=task, key=key):
+                model = create_model("nano", task, device)
+                weights = model.state_dict()
+                weights[key] = weights[key][:, :, None, None]
+                with self.assertRaises(RuntimeError) as error:
+                    model.load_state_dict(weights, strict=True)
+                self.assertIn(f"size mismatch for {key}:", str(error.exception))

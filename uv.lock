@@ -682,7 +682,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "tensorboard", specifier = ">=2.22.0" },
+    { name = "tensorboard" },
     { name = "torch" },
     { name = "torchvision" },
     { name = "tqdm" },

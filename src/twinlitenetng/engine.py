@@ -30,15 +30,11 @@ def resolve_device(name: str) -> torch.device:
     return device
 
 
-def create_model(config: str, task: TaskSelection, device: torch.device, *, state_dict=None) -> nn.Module:
-    if state_dict is not None and any(key.startswith(("up_1.", "up_1_da.", "up_1_ll.")) for key in state_dict):
-        raise ValueError("Pre-Muon checkpoints are not supported. Use Muon weights or train from scratch.")
-    # Select the original Muon normalization before constructing EMA and optimizers.
-    legacy = state_dict is not None and "encoder.level1.bn.running_mean" in state_dict
+def create_model(config: str, task: TaskSelection, device: torch.device) -> nn.Module:
     if task == "both":
-        model = TwinLiteNetPlus(config, legacy_batchnorm=legacy)
+        model = TwinLiteNetPlus(config)
     else:
-        model = SingleLiteNetPlus(config, directional=task == "LL", legacy_batchnorm=legacy)
+        model = SingleLiteNetPlus(config, directional=task == "LL")
     return model.to(device)
 
 
@@ -49,13 +45,13 @@ def load_model(
         raise ValueError("--half requires a CUDA device")
     state = torch.load(weight, map_location="cpu", weights_only=True)
     weights = state.get("ema_state_dict") or state.get("state_dict", state)
-    model = create_model(config, task, device, state_dict=weights)
+    model = create_model(config, task, device)
     model.load_state_dict(weights)
     model.eval()
     if fuse:
         from .deploy import fuse_for_inference
 
-        # Fold running statistics in FP32 before rounding weights to FP16.
+        # Fold residuals in FP32 before rounding weights to FP16.
         model = fuse_for_inference(model)
     return model.half() if half else model
 
@@ -219,15 +215,15 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     checkpoint = None
     if options.resume is not None:
         checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
-        if not {"epoch", "state_dict"} <= checkpoint.keys() or not ("optimizers" in checkpoint or "optimizer" in checkpoint):
-            raise ValueError("--resume requires a training checkpoint, not a model weight file")
-    model = create_model(options.config, data.task, device, state_dict=checkpoint["state_dict"] if checkpoint else None)
+        if not {"epoch", "state_dict", "optimizers"} <= checkpoint.keys():
+            raise ValueError("--resume requires a training checkpoint with Muon and AdamW optimizer states")
+    model = create_model(options.config, data.task, device)
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
     val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
     from .training import (
         CompiledMuon, CompiledTrainingObjective, MatrixMuon, TrainingObjective,
-        migrate_optimizer_states, split_parameters,
+        split_parameters,
     )
 
     objective_type = CompiledTrainingObjective if options.compile else TrainingObjective
@@ -255,21 +251,15 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     if checkpoint is not None:
         start_epoch = checkpoint["epoch"]
         model.load_state_dict(checkpoint["state_dict"])
-        if "optimizers" in checkpoint:
-            if "muon_layout" not in checkpoint:
-                migrate_optimizer_states(checkpoint, model, matrices, other_params)
-                print("Migrated optimizer groups; newly assigned Muon weights start with fresh momentum.")
-            for name, optimizer in optimizers.items():
-                saved = checkpoint["optimizers"][name]
-                if name == "adamw":
-                    # load_state_dict chooses the step tensor's device from this flag.
-                    for group in saved["param_groups"]:
-                        group["fused"] = True if options.compile else None
-                optimizer.load_state_dict(saved)
-            if scaler.is_enabled() and checkpoint.get("scaler"):
-                scaler.load_state_dict(checkpoint["scaler"])
-        else:
-            print("Legacy AdamW checkpoint: resuming with fresh Muon and AdamW optimizer states.")
+        for name, optimizer in optimizers.items():
+            saved = checkpoint["optimizers"][name]
+            if name == "adamw":
+                # load_state_dict chooses the step tensor's device from this flag.
+                for group in saved["param_groups"]:
+                    group["fused"] = True if options.compile else None
+            optimizer.load_state_dict(saved)
+        if scaler.is_enabled() and checkpoint.get("scaler"):
+            scaler.load_state_dict(checkpoint["scaler"])
         if ema is not None:
             ema.model.load_state_dict(checkpoint.get("ema_state_dict") or checkpoint["state_dict"])
             ema.updates += checkpoint.get("updates") or 0
@@ -309,7 +299,7 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             for _, images, targets in batches:
                 for optimizer in optimizers.values():
                     optimizer.zero_grad(set_to_none=True)
-                # Do not specialize a second graph or pad samples into BatchNorm.
+                # Avoid specializing a second graph for the short final batch.
                 compiled_batch = options.compile and images.shape[0] == full_batch
                 if compiled_batch:
                     torch.compiler.cudagraph_mark_step_begin()
