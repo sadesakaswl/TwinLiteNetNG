@@ -297,8 +297,6 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             monitor.start_epoch(epoch + 1, lr)
         with tqdm(train_loader, disable=not data.verbose, desc="Training") as batches:
             for _, images, targets in batches:
-                for optimizer in optimizers.values():
-                    optimizer.zero_grad(set_to_none=True)
                 # Avoid specializing a second graph for the short final batch.
                 compiled_batch = options.compile and images.shape[0] == full_batch
                 if compiled_batch:
@@ -324,6 +322,10 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
                     monitor.after_update(focal, tversky, loss, images.shape[0])
                 if data.verbose:
                     batches.set_postfix(focal=focal.item(), tversky=tversky.item(), loss=loss.item())
+                # Release gradients and batch tensors before the next batch or validation.
+                for optimizer in optimizers.values():
+                    optimizer.zero_grad(set_to_none=True)
+                del images, targets, labels, focal, tversky, loss
 
         if monitor is not None:
             monitor.end_epoch()
