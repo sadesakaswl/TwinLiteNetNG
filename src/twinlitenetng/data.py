@@ -33,7 +33,7 @@ def _sample_warp(image: Tensor, masks: Tensor, grid: Tensor) -> tuple[Tensor, Te
     return photo, labels
 
 
-# These kernels run per sample, before the training graph's step boundary.
+# Per-sample augmentation kernels accept varying image sizes.
 @torch.compile(mode="default", fullgraph=True, dynamic=True)
 def _warp_cuda(image: Tensor, masks: Tensor, params: Tensor) -> tuple[Tensor, Tensor]:
     h, w = image.shape[-2:]
