@@ -30,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     inference = commands.add_parser("infer", aliases=["demo"], help="save segmentation overlays for photos")
 
     for command in (training, evaluation, inference):
-        command.add_argument("--config", choices=tuple(MODEL_CONFIGS), default="nano", help="model size (default: nano)")
+        command.add_argument("--config", choices=tuple(MODEL_CONFIGS), default="nano", help="Muon model size (default: nano)")
         command.add_argument("--task", choices=TASKS, default="both", help="DA: drivable area; LL: lane lines (default: both)")
         command.add_argument("--device", default="auto", help="auto (default), cpu, cuda, or cuda:N")
     for command in (training, evaluation):
@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (evaluation, inference):
         command.add_argument("--weight", type=Path, required=True, help="model weights or training checkpoint")
         command.add_argument("--half", action="store_true", help="run in FP16 (CUDA only)")
-        command.add_argument("--fuse", action="store_true", help="fold inference layers for muon-* models")
+        command.add_argument("--fuse", action="store_true", help="fold inference layers after loading weights")
         command.add_argument("--compile", action="store_true", help="compile forward for repeated inference (slow first call)")
 
     training.add_argument("--max-epochs", "--max_epochs", type=positive_int, default=100)

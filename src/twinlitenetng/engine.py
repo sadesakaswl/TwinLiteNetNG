@@ -24,7 +24,9 @@ def resolve_device(name: str) -> torch.device:
 
 
 def create_model(config: str, task: TaskSelection, device: torch.device, *, state_dict=None) -> nn.Module:
-    # Select the original normalization before constructing EMA and optimizers.
+    if state_dict is not None and any(key.startswith(("up_1.", "up_1_da.", "up_1_ll.")) for key in state_dict):
+        raise ValueError("Pre-Muon checkpoints are not supported. Use Muon weights or train from scratch.")
+    # Select the original Muon normalization before constructing EMA and optimizers.
     legacy = state_dict is not None and "encoder.level1.bn.running_mean" in state_dict
     if task == "both":
         model = TwinLiteNetPlus(config, legacy_batchnorm=legacy)

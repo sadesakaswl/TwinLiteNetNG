@@ -3,10 +3,10 @@ from copy import deepcopy
 from unittest.mock import patch
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 from torch.nn import functional as F
 
-from twinlitenetng.model import CAAM
+from twinlitenetng.model import CAAM, PixelRMSNorm
 
 
 def legacy_attention(query: Tensor, key: Tensor, value: Tensor, **_kwargs: float) -> Tensor:
@@ -22,7 +22,7 @@ class AttentionTests(unittest.TestCase):
 
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(0)
-            caam = CAAM(16, 5, (2, 4), nn.BatchNorm2d).double().eval()
+            caam = CAAM(16, 5, (2, 4), PixelRMSNorm).double().eval()
             legacy_caam = deepcopy(caam)
             inputs = torch.randn(2, 16, 6, 8, dtype=torch.float64, requires_grad=True)
             legacy_inputs = inputs.detach().clone().requires_grad_()

@@ -34,6 +34,8 @@ Semantic segmentation is crucial for autonomous driving, particularly for Drivab
 
 ## Main Results
 
+These published results refer to the original architectures, not the current Muon models.
+
 <p align="left">
   <img src="https://github.com/user-attachments/assets/fd17c313-ff9a-4044-a9c5-8c15b482606b" width=50%> <br>
   Comparison of evaluation metrics mIoU (Drivable Area Segmentation) - IoU (Lane Segmentation) - GFLOPs of various models on the BDD100K dataset.
@@ -81,7 +83,7 @@ The project targets Python 3.14 and declares only PyTorch, torchvision, and tqdm
 
 ## Model weights
 
-This version uses SiLU activations. The [original pretrained weights](https://drive.google.com/drive/folders/1EqBzUw0b17aEumZmWYrGZmbx_XJqU-vz?usp=sharing) and other checkpoints trained with PReLU are not compatible. Train this variant before running evaluation or inference.
+All four sizes now use the Muon architecture. The [original pretrained weights](https://drive.google.com/drive/folders/1EqBzUw0b17aEumZmWYrGZmbx_XJqU-vz?usp=sharing) and other pre-Muon checkpoints are incompatible. Use matching Muon weights or train from scratch. To run the removed baseline architectures, use revision `fc4e38e`.
 
 
 ## Dataset
@@ -112,12 +114,12 @@ uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --ema
 uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL --ema
 ```
 
-Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano`, `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
+Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano` (default), `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
 For CUDA training, opt in with `--compile`:
 
 ```bash
-uv run twinlitenetng train --data-root /path/to/bdd100k --config muon-nano --device cuda --compile --ema
+uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --device cuda --compile --ema
 ```
 
 Workers read and decode images and masks on CPU. The main process transfers pinned samples before resizing, augmentation, padding, and target construction. Warp, HSV, bilateral and Gaussian filtering run as separate dynamic-shape `@torch.compile` CUDA kernels. Sampled values are tensor inputs rather than Python constants, so changing gains or blur radii does not require a separate graph. Flip, crop, resizing, padding and label construction stay eager on CUDA. Random choices, file decoding, optimizer orchestration, logging and checkpoint I/O still use the host.
@@ -126,31 +128,33 @@ Workers read and decode images and masks on CPU. The main process transfers pinn
 
 Compilation and graph capture cost time and memory. The training objective and Muon update each require a full graph (`fullgraph=True`). A short final batch runs the objective and backward eagerly on CUDA instead of specializing another graph, padding, or dropping samples. If the entire dataset is smaller than the requested batch, its actual size is the compiled size. A new training run (including resume) creates a new optimizer and may compile or capture again. Full-resolution transfers can increase pinned memory use; reduce `--num-workers` or `--batch-size` if needed. Avoid `--verbose` when timing because scalar logging synchronizes CUDA. Run `TWIN_TEST_COMPILE=1 uv run python -m unittest discover -s tests` to include the CUDA training/resume integration test.
 
-All configurations use `torch.optim.Muon` for linear, convolutional (including depthwise, ECA and transposed convolution) and gate slope weights. Kernels keep their original model shapes; the optimizer uses shared-storage `[weight.shape[0], -1]` matrices and reshapes gradients before unscaling. This gives one row per filter for standard and depthwise convolutions, one per input channel for transposed convolution, and a column vector for `gate_scale`. AdamW handles normalization parameters, residual LayerScale and all biases. Both optimizers follow the same learning-rate schedule.
+All configurations use `torch.optim.Muon` for linear, convolutional (including depthwise and ECA convolutions) and gate slope weights. Kernels keep their original model shapes; the optimizer uses shared-storage `[weight.shape[0], -1]` matrices and reshapes gradients before unscaling. This gives one row per filter for standard and depthwise convolutions and a column vector for `gate_scale`. AdamW handles normalization parameters, residual LayerScale and all biases. Both optimizers follow the same learning-rate schedule.
 
-For the experimental architecture, use `--config muon-nano`, `muon-small`, `muon-medium`, or `muon-large`. At 1/4 and 1/8 resolution the encoder splits channels across an identity path and depthwise 3×3, 1×7 and 7×1 filters. RMSNorm and a per-pixel SwiGLU mix channels, with learned LayerScale on the residual branch. Each stage ends with efficient channel attention (ECA). Stochastic depth increases from 0 to 0.1 within multi-block stages and is disabled for single-block stages.
+### Muon architecture
+
+At 1/4 and 1/8 resolution the encoder splits channels across an identity path and depthwise 3×3, 1×7 and 7×1 filters. RMSNorm and a per-pixel SwiGLU mix channels, with learned LayerScale on the residual branch. Each stage ends with efficient channel attention (ECA). Stochastic depth increases from 0 to 0.1 within multi-block stages and is disabled for single-block stages.
 
 `SpatialLinear` downsamples with successive depthwise 7×1 and 1×7 filters, each striding along one axis. Encoder fusions use depthwise 3×3 filters. Both paths apply a per-pixel linear projection, channel-wise RMSNorm and SiLU after spatial filtering. CAAM uses linear projections along the channel or node axis, followed by a per-pixel Linear → LayerNorm → SiLU projection instead of a dense 3×3 convolution.
 
-New `muon-*` models use hybrid normalization: the stem, encoder spatial projections and CAAM output use per-pixel RMSNorm with a learned offset. Each decoder refinement uses GroupNorm with the largest channel divisor up to eight groups. These layers do not track batch statistics. The original `nano`, `small`, `medium` and `large` configs retain BatchNorm. Evaluation, inference and resume automatically preserve the old BatchNorm architecture for compatible checkpoints containing stem running statistics. Train from scratch to use hybrid normalization.
+All sizes use hybrid normalization: the stem, encoder spatial projections and CAAM output use per-pixel RMSNorm with a learned offset. Each decoder refinement uses GroupNorm with the largest channel divisor up to eight groups. These layers do not track batch statistics. Evaluation, inference and resume automatically preserve BatchNorm for compatible older Muon checkpoints containing stem running statistics. Train from scratch to use hybrid normalization.
 
 The decoder shares learned skip features between heads. At 1/4 resolution each head predicts a gate from both decoder and skip features and applies it to a linear projection of the skip. At 1/2 resolution a cheaper channel-wise gate avoids a second high-resolution linear fusion. The final depthwise refinement uses a 3×3 kernel for drivable area and a vertical 5×1 kernel for lane lines. The final per-pixel `nn.Linear` is equivalent to a 1×1 convolution. Muon updates its weight and AdamW updates its bias. Compatible checkpoints with the old 1×1 classifier load automatically; resume retains optimizer states for unchanged assignments and initializes fresh Muon momentum for reassigned weights. CAAM uses PyTorch SDPA with `scale=1.0` to preserve the original attention formula across all variants.
 
-Train from scratch and use the same `muon-*` configuration and task for resume, evaluation, and inference. Earlier `muon-*` checkpoints, including those from `d495331`, are incompatible with these encoder, attention, and decoder changes. The four baseline architectures are unchanged. Validate accuracy and latency on your target device before switching.
+Use the same model size and task for resume, evaluation, and inference. Early Muon checkpoints predating the current encoder, attention and decoder (including `d495331`) are incompatible.
 
 Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training. AdamW-only checkpoints from a matching SiLU model restore the model, epoch, and EMA (if enabled), but start with fresh optimizer states.
 
 ## Evaluation and photo inference
 
 ```sh
-uv run twinlitenetng eval --data-root /path/to/bdd100k --config nano --weight pretrained/nano.pth
-uv run twinlitenetng infer --config nano --weight pretrained/nano.pth --source inference/images
+uv run twinlitenetng eval --data-root /path/to/bdd100k --config nano --weight path/to/model.pth
+uv run twinlitenetng infer --config nano --weight path/to/model.pth --source inference/images
 ```
 
-For `muon-*` checkpoints, add `--fuse` to `eval` or `infer` to make an inference-only copy after loading weights:
+Add `--fuse` to `eval` or `infer` to make an inference-only copy after loading weights:
 
 ```bash
-uv run twinlitenetng infer --config muon-nano --weight path/to/model.pth --source inference/images --device cuda --half --fuse
+uv run twinlitenetng infer --config nano --weight path/to/model.pth --source inference/images --device cuda --half --fuse
 ```
 
 Fusion keeps input-dependent RMSNorm and GroupNorm intact. For legacy Muon checkpoints it folds fixed BatchNorm statistics into the stem, encoder projections and decoder kernels in FP32 before optional FP16 conversion. Decoder residuals become unit center taps in the depthwise kernels. Stacking the two SwiGLU input matrices saves a projection launch without reducing their arithmetic. Training still uses separate Muon matrices; use the original checkpoint for training or resume, not the fused state. Rounding can change logits slightly. Benchmark on your device: copying and folding add startup cost, especially for single photos.
@@ -158,7 +162,7 @@ Fusion keeps input-dependent RMSNorm and GroupNorm intact. For legacy Muon check
 For repeated inference with stable input shapes, `--compile` wraps only the model forward in `@torch.compile(mode="reduce-overhead")`. It works with `eval` and `infer`, independently of `--fuse`. Compilation is lazy: the first call can take seconds, new shapes may trigger recompilation, and CUDA graphs can use additional memory. Leave it off for one-off photos. For example:
 
 ```bash
-uv run twinlitenetng infer --config muon-nano --weight path/to/model.pth --source inference/images --device cuda --half --fuse --compile
+uv run twinlitenetng infer --config nano --weight path/to/model.pth --source inference/images --device cuda --half --fuse --compile
 ```
 
 Use the same `--config` and `--task` as the weights. With `--half`, evaluation or inference uses FP16 on CUDA. Inference accepts a photo, directory, or quoted glob and saves overlays to `inference/output` by default. Supported inputs are JPEG, PNG, WebP, and GIF (first frame). Video and webcam input are not supported without a separate video dependency.

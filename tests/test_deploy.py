@@ -24,13 +24,7 @@ class DeployTests(unittest.TestCase):
         for model_type in (SingleLiteNetPlus, TwinLiteNetPlus):
             with self.subTest(model=model_type.__name__), torch.random.fork_rng(devices=[]):
                 torch.random.default_generator.manual_seed(0)
-                model = model_type("muon-nano").cpu().eval()
-                for layer in model.modules():
-                    if isinstance(layer, nn.BatchNorm2d):
-                        layer.running_mean.uniform_(-0.5, 0.5)
-                        layer.running_var.uniform_(0.25, 2.0)
-                        layer.weight.uniform_(-1.5, 1.5)
-                        layer.bias.uniform_(-0.5, 0.5)
+                model = model_type().cpu().eval()
 
                 original_state = {name: value.clone() for name, value in model.state_dict().items()}
                 matrix_counts = _matrix_counts(model)
@@ -69,14 +63,14 @@ class DeployTests(unittest.TestCase):
         with torch.compiler.set_stance("force_eager"):
             image = torch.randn(1, 3, 64, 96)
             for model_type in (SingleLiteNetPlus, TwinLiteNetPlus):
-                model = fuse_for_inference(model_type("muon-nano").eval())
+                model = fuse_for_inference(model_type("nano").eval())
                 wrapped = CompiledInference(model).eval()
                 torch.testing.assert_close(wrapped(image), model(image))
 
     def test_rejects_training_muon_model(self) -> None:
         with self.assertRaises(ValueError):
-            fuse_for_inference(TwinLiteNetPlus("muon-nano").train())
+            fuse_for_inference(TwinLiteNetPlus("nano").train())
 
-    def test_rejects_eval_non_muon_model(self) -> None:
+    def test_rejects_unsupported_eval_module(self) -> None:
         with self.assertRaises(ValueError):
-            fuse_for_inference(TwinLiteNetPlus("nano").eval())
+            fuse_for_inference(nn.Identity().eval())

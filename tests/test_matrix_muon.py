@@ -25,7 +25,7 @@ class MatrixMuonTests(unittest.TestCase):
             self.assertIsNone(optimizer.param_groups[0]["params"][0].grad)
 
     def test_old_optimizer_state_follows_parameter_not_index(self):
-        model = TwinLiteNetPlus("muon-nano")
+        model = TwinLiteNetPlus("nano")
         weights = model.state_dict()
         groups = {"muon": [], "adamw": []}
         names = {}

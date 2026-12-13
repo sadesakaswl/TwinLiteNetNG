@@ -1,8 +1,7 @@
-from typing import NotRequired, TypedDict
+from typing import TypedDict
 
 
 class ModelConfig(TypedDict):
-    linear_mixer: NotRequired[bool]
     p: int
     q: int
     channels: tuple[int, int, int, int, int]
@@ -15,6 +14,3 @@ MODEL_CONFIGS: dict[str, ModelConfig] = {
     "medium": {"p": 3, "q": 5, "channels": (16, 32, 64, 128, 256)},
     "large": {"p": 5, "q": 7, "channels": (32, 64, 128, 256, 512)},
 }
-
-for size, base in list(MODEL_CONFIGS.items()):
-    MODEL_CONFIGS[f"muon-{size}"] = {**base, "linear_mixer": True}

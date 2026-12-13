@@ -9,7 +9,7 @@ import torch
 from torch import Tensor, nn
 from torchvision.io import write_jpeg, write_png
 
-from twinlitenetng.cli import main
+from twinlitenetng.cli import build_parser, main
 from twinlitenetng.data import BDD100K, augment_hsv
 from twinlitenetng.engine import load_model, segmentation_metrics
 from twinlitenetng.images import letterbox, read_photo
@@ -39,7 +39,20 @@ class PortTests(unittest.TestCase):
                     self.assertTrue(any(isinstance(module, nn.SiLU) for module in modules))
                     self.assertFalse(any(isinstance(module, nn.PReLU) for module in modules))
 
-    def test_muon_variant_forward_and_optimizer_step(self) -> None:
+    def test_only_canonical_model_sizes_are_accepted(self) -> None:
+        sizes = ("nano", "small", "medium", "large")
+        self.assertEqual(set(MODEL_CONFIGS), set(sizes))
+        parser = build_parser()
+        self.assertEqual(parser.parse_args(["train"]).config, "nano")
+        for size in sizes:
+            with self.subTest(size=size):
+                self.assertEqual(parser.parse_args(["train", "--config", size]).config, size)
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parser.parse_args(["train", "--config", f"muon-{size}"])
+                with self.assertRaises(KeyError):
+                    TwinLiteNetPlus(f"muon-{size}")
+
+    def test_default_muon_forward_and_optimizer_step(self) -> None:
         old_threads = torch.get_num_threads()
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, old_threads)
@@ -47,7 +60,7 @@ class PortTests(unittest.TestCase):
             with self.subTest(model=model_type.__name__), torch.random.fork_rng(devices=[]):
                 torch.random.default_generator.manual_seed(0)
                 image = torch.randn(2, 3, 64, 96)
-                model = model_type("muon-nano")
+                model = model_type()
                 muon_params, adamw_params = split_parameters(model)
                 muon = MatrixMuon(muon_params, weight_decay=0, adjust_lr_fn="match_rms_adamw")
                 adamw = torch.optim.AdamW(adamw_params, weight_decay=0)
@@ -193,23 +206,22 @@ class PortTests(unittest.TestCase):
             ]))
             common = ["--data-root", temp, "--device", "cpu", "--num-workers", "0", "--batch-size", "1"]
             out = root / "models"
-            for task, config in (("both", "nano"), ("LL", "nano"), ("both", "muon-nano")):
-                model_dir = out / config / task
-                main(["train", *common, "--task", task, "--config", config, "--max-epochs", "1",
+            for task in ("both", "LL"):
+                model_dir = out / "nano" / task
+                main(["train", *common, "--task", task, "--config", "nano", "--max-epochs", "1",
                       "--save-dir", str(model_dir), "--hyp", str(hyp), "--ema"])
                 weight = model_dir / "model_0.pth"
                 self.assertTrue(weight.is_file())
-                fusion = ["--fuse"] if config.startswith("muon-") else []
-                main(["eval", *common, "--task", task, "--config", config, "--weight", str(weight), *fusion])
-                photos = root / "overlays" / config / task
-                main(["infer", *fusion, "--device", "cpu", "--task", task, "--config", config, "--weight", str(weight),
+                main(["eval", *common, "--task", task, "--config", "nano", "--weight", str(weight), "--fuse"])
+                photos = root / "overlays" / "nano" / task
+                main(["infer", "--fuse", "--device", "cpu", "--task", task, "--config", "nano", "--weight", str(weight),
                       "--img-size", "63", "--source", str(root / "images" / "val"), "--save-dir", str(photos)])
                 self.assertEqual(read_photo(photos / "photo.jpg").shape, (3, 720, 1280))
-            model_dir = out / "muon-nano" / "both"
+            model_dir = out / "nano" / "both"
             checkpoint_path = model_dir / "checkpoint.pth.tar"
             resume_hyp = root / "resume-hyp.toml"
             resume_hyp.write_text(hyp.read_text() + "\nmuon_momentum = 0.8\n")
-            main(["train", *common, "--config", "muon-nano", "--max-epochs", "2", "--ema",
+            main(["train", *common, "--config", "nano", "--max-epochs", "2", "--ema",
                   "--save-dir", str(model_dir), "--resume", str(checkpoint_path), "--hyp", str(resume_hyp)])
             checkpoint = torch.load(checkpoint_path, weights_only=True)
             self.assertEqual(checkpoint["epoch"], 2)
@@ -223,7 +235,7 @@ class PortTests(unittest.TestCase):
             adamw_state = checkpoint["optimizers"]["adamw"]["state"].values()
             self.assertTrue(adamw_state)
             self.assertTrue(all(state["step"].item() == 2 for state in adamw_state))
-            model = load_model("muon-nano", "both", checkpoint_path, torch.device("cpu"), False)
+            model = load_model("nano", "both", checkpoint_path, torch.device("cpu"), False)
             muon_params, adamw_params = split_parameters(model)
             self.assertEqual(len(muon_state), len(muon_params))
             self.assertEqual(

@@ -63,7 +63,7 @@ class _FusedSwiGLU(nn.Module):
 @torch.no_grad()
 def fuse_for_inference(model: nn.Module) -> nn.Module:
     """Return a fused eval copy of a Muon model after loading its checkpoint."""
-    if not isinstance(model, (SingleLiteNetPlus, TwinLiteNetPlus)) or not model.use_muon_decoder:
+    if not isinstance(model, (SingleLiteNetPlus, TwinLiteNetPlus)):
         raise ValueError("Inference fusion requires a Muon model")
     if any(module.training for module in model.modules()):
         raise ValueError("Inference fusion requires the entire model to be in eval mode")
