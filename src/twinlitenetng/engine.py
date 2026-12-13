@@ -1,6 +1,6 @@
 import math
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -66,7 +66,7 @@ class CUDABatches(DataLoader):
         from .data import prepare_cuda_batch
 
         for batch in super().__iter__():
-            yield prepare_cuda_batch(batch, self.device, self.hyp, self.training, compact_targets=True)
+            yield prepare_cuda_batch(batch, self.device, self.hyp, self.training)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +105,6 @@ class TrainingOptions:
     resume: Path | None
     ema: bool
     compile: bool = False
-    low_vram: bool = False
 
 
 class ModelEMA:
@@ -159,9 +158,7 @@ def evaluate(model: nn.Module, loader: DataLoader, task: TaskSelection, verbose:
         count = images.shape[0]
         for i, (head, prediction, target) in enumerate(zip(tasks, predictions, targets, strict=True)):
             predicted = prediction[:, :, PAD_ROWS:-PAD_ROWS].argmax(dim=1)
-            actual = target.to(device, non_blocking=True)
-            if actual.ndim == 4:
-                actual = actual.argmax(dim=1)
+            actual = target.to(device, non_blocking=True).argmax(dim=1)
             metrics = segmentation_metrics(predicted, actual, balanced=head == "LL" or task != "both")
             totals[i] += count * metrics
         seen += count
@@ -174,11 +171,6 @@ def evaluate(model: nn.Module, loader: DataLoader, task: TaskSelection, verbose:
 
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     data, device = options.data, options.device
-    if options.low_vram:
-        if device.type != "cuda":
-            raise ValueError("train --low-vram requires a CUDA device")
-        options = replace(options, compile=True)
-        print("Low VRAM: compiled CUDA training in FP32 without objective graph replay")
     if options.compile and device.type != "cuda":
         raise ValueError("train --compile requires a CUDA device")
     checkpoint = None
@@ -191,22 +183,14 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
     val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
     from .training import (
-        CompiledMuon, CompiledTrainingObjective, LowMemoryTrainingObjective, MatrixMuon,
-        TrainingObjective, migrate_optimizer_states, split_parameters,
+        CompiledMuon, CompiledTrainingObjective, MatrixMuon, TrainingObjective,
+        migrate_optimizer_states, split_parameters,
     )
 
-    loss_type = SegmentationLoss
-    if options.low_vram and torch.version.cuda is not None:
-        # Only the CUDA low-memory path requires Triton. Keep CPU imports portable.
-        from .triton_loss import FusedSegmentationLoss
-
-        loss_type = FusedSegmentationLoss
-    criterion = loss_type(hyp, data.task).to(device)
+    objective_type = CompiledTrainingObjective if options.compile else TrainingObjective
+    criterion = SegmentationLoss(hyp, data.task).to(device)
+    objective = objective_type(model, criterion)
     eager_objective = TrainingObjective(model, criterion)
-    objective = eager_objective
-    if options.compile:
-        objective_type = LowMemoryTrainingObjective if options.low_vram else CompiledTrainingObjective
-        objective = objective_type(model, criterion)
     full_batch = min(data.batch_size, len(train_loader.dataset))
     matrices, other_params = split_parameters(model)
     muon_params = sum(p.numel() for p in matrices)
@@ -222,7 +206,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
             fused=True if options.compile else None,
         ),
     }
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and not options.low_vram)
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     ema = ModelEMA(model, compile=options.compile) if options.ema else None
     start_epoch = 0
     if checkpoint is not None:
@@ -268,7 +252,7 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
                     optimizer.zero_grad(set_to_none=True)
                 # Do not specialize a second graph or pad samples into BatchNorm.
                 compiled_batch = options.compile and images.shape[0] == full_batch
-                if compiled_batch and not options.low_vram:
+                if compiled_batch:
                     torch.compiler.cudagraph_mark_step_begin()
                 images = images.to(device, non_blocking=True)
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
@@ -283,7 +267,6 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
                     ema.update()
                 if data.verbose:
                     batches.set_postfix(focal=focal.item(), tversky=tversky.item(), loss=loss.item())
-                del images, targets, labels, focal, tversky, loss
 
         export_model = ema.model if ema is not None else model
         evaluate(export_model, val_loader, data.task, data.verbose)

@@ -114,15 +114,7 @@ uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL 
 
 Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano`, `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
-For FP32 CUDA training without the training objective's CUDA graph replay pool, use `--low-vram` (implies `--compile`):
-
-```bash
-uv run twinlitenetng train --data-root /path/to/bdd100k --config muon-nano --device cuda --compile --ema --low-vram
-```
-
-Low-memory mode uses neither BF16/FP16 autocast nor gradient scaling. Training and validation use FP32 model inputs and weights. The objective, backward, Muon, enabled EMA and compiled augmentations still run on CUDA. For full batches, AOTAutograd selectively recomputes activations during backward using a 0.5 activation budget. This is a tradeoff between saved activations and extra computation, not a cap on total VRAM. The budget is scoped to the low-memory objective via PyTorch's private `torch._functorch.config.patch` API (tested on PyTorch 2.15). Disabling objective replay can also reduce reserved memory at the cost of throughput. In both compiled modes, CUDA preprocessing stores a single boolean mask per task instead of two FP32 channels (1 vs 8 bytes per pixel). The standard loss reconstructs the channels internally. On NVIDIA CUDA, `--low-vram` uses a Triton focal/Tversky loss for FP32 logits and compact masks. It reduces both classes in tiles, then recomputes probabilities in backward rather than saving full-resolution maps. This path requires Triton with `torch.library.wrap_triton` and supports first-order gradients. Unsupported shapes, layouts and one-hot targets use the standard loss. CPU and standard training do not import the Triton kernels.
-
-For standard CUDA training with compilation, opt in with `--compile`:
+For CUDA training, opt in with `--compile`:
 
 ```bash
 uv run twinlitenetng train --data-root /path/to/bdd100k --config muon-nano --device cuda --compile --ema
