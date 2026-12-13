@@ -6,7 +6,7 @@ from torch import Tensor, nn
 from .losses import SegmentationLoss
 
 
-@torch.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
+@torch.compile(mode="default", fullgraph=True, dynamic=False)
 def update_ema(averages: tuple[Tensor, ...], sources: tuple[Tensor, ...], updates: Tensor) -> None:
     """Update persistent EMA buffers without specializing on the step number."""
     updates.add_(1)
@@ -68,9 +68,7 @@ class MatrixMuon(torch.optim.Muon):
 class CompiledMuon(MatrixMuon):
     """Compile the native update separately from GradScaler's overflow checks."""
 
-    # The backward graph owns .grad storage. A second CUDA graph must not
-    # start a new replay before both optimizers have consumed those gradients.
-    @torch.compile(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
+    @torch.compile(mode="default", fullgraph=True, dynamic=False)
     def step(self, closure=None):
         return super().step(closure)
 
@@ -90,6 +88,6 @@ class TrainingObjective(nn.Module):
 
 
 class CompiledTrainingObjective(TrainingObjective):
-    @torch.compile(mode="reduce-overhead", fullgraph=True, dynamic=False)
+    @torch.compile(mode="default", fullgraph=True, dynamic=False)
     def forward(self, images: Tensor, targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor, Tensor]:
         return super().forward(images, targets)

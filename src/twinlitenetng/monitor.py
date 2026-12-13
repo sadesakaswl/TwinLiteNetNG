@@ -51,7 +51,7 @@ class TrainingMonitor:
 
     @torch.no_grad()
     def after_update(self, focal: Tensor, tversky: Tensor, loss: Tensor, batch_size: int) -> None:
-        # Copy into monitor-owned storage before the next CUDA graph replay.
+        # Keep only detached scalar values for this logging window.
         torch.stack((loss.detach(), focal.detach(), tversky.detach()), out=self._losses[len(self._batch_sizes)])
         self._batch_sizes.append(batch_size)
         self.step += 1

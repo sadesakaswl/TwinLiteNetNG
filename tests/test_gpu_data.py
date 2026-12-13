@@ -43,8 +43,7 @@ class GPUDataTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available() and os.getenv("TWIN_TEST_COMPILE") == "1", "slow CUDA compile test")
     def test_compiled_training_resume(self) -> None:
-        # Four full batches and one short batch per epoch exercise capture,
-        # replay, the eager tail and the next epoch's new learning rate.
+        # Exercise compiled batches, the eager tail and the next epoch's new learning rate.
         for folder in ("images", "drivable_area_annotations", "lane_line_annotations"):
             directory = self.root / folder / "train"
             for i in range(2, 9):

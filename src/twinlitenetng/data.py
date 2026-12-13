@@ -34,8 +34,7 @@ def _sample_warp(image: Tensor, masks: Tensor, grid: Tensor) -> tuple[Tensor, Te
 
 
 # These kernels run per sample, before the training graph's step boundary.
-# Leave CUDA graph replay off so successive calls can retain each other's outputs.
-@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+@torch.compile(mode="default", fullgraph=True, dynamic=True)
 def _warp_cuda(image: Tensor, masks: Tensor, params: Tensor) -> tuple[Tensor, Tensor]:
     h, w = image.shape[-2:]
     xx, xy, yx, yy, tx, ty = params.unbind()
@@ -79,7 +78,7 @@ def augment_hsv(image: Tensor, hyp: Hyperparameters) -> Tensor:
     return _adjust_hsv(image, gains)
 
 
-@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+@torch.compile(mode="default", fullgraph=True, dynamic=True)
 def _hsv_cuda(image: Tensor, gains: Tensor) -> Tensor:
     return _adjust_hsv(image, gains)
 
@@ -104,7 +103,7 @@ def bilateral_blur(image: Tensor, sigma: float) -> Tensor:
     return _bilateral(image, 2 * sigma**2, radius)
 
 
-@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+@torch.compile(mode="default", fullgraph=True, dynamic=True)
 def _bilateral_cuda(image: Tensor, params: Tensor) -> Tensor:
     spatial_variance, active_radius = params.unbind()
     # The sampled sigma is at most 1, so a radius-two stencil covers all draws.
@@ -137,7 +136,7 @@ def _bilateral(
     return (blended / total * 255).round().to(torch.uint8)
 
 
-@torch.compile(fullgraph=True, dynamic=True, options={"triton.cudagraphs": False})
+@torch.compile(mode="default", fullgraph=True, dynamic=True)
 def _gaussian_cuda(image: Tensor, params: Tensor) -> Tensor:
     sigma, active_radius = params.unbind()
     # ceil(3 * sigma) is at most four; reflect padding also needs radius < H, W.
