@@ -1,7 +1,10 @@
 import math
+from contextlib import ExitStack
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from time import time_ns
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
@@ -12,6 +15,10 @@ from .data import BDD100K, PAD_ROWS
 from .losses import SegmentationLoss
 from .model import SingleLiteNetPlus, TwinLiteNetPlus
 from .settings import Hyperparameters, TaskSelection, selected_tasks
+
+
+if TYPE_CHECKING:
+    from .monitor import TrainingMonitor
 
 
 def resolve_device(name: str) -> torch.device:
@@ -105,8 +112,10 @@ class TrainingOptions:
     epochs: int
     save_dir: Path
     resume: Path | None
-    ema: bool
-    compile: bool = False
+    ema: bool = True
+    compile: bool | None = None
+    tensorboard: Path | bool = True
+    log_interval: int = 100
 
 
 class ModelEMA:
@@ -148,23 +157,43 @@ def segmentation_metrics(prediction: Tensor, target: Tensor, balanced: bool) -> 
 
 
 @torch.inference_mode()
-def evaluate(model: nn.Module, loader: DataLoader, task: TaskSelection, verbose: bool) -> None:
+def evaluate(
+    model: nn.Module, loader: DataLoader, task: TaskSelection, verbose: bool, *,
+    monitor: TrainingMonitor | None = None, criterion: SegmentationLoss | None = None,
+) -> None:
     model.eval()
     tasks = selected_tasks(task)
     # Keep the original batch-weighted metrics so evaluation remains comparable.
     device = next(model.parameters()).device
     totals = torch.zeros(len(tasks), 3, dtype=torch.float64, device=device)
+    loss_total = totals.new_zeros(()) if monitor is not None else None
     seen = 0
     for _, images, targets in tqdm(loader, disable=not verbose, desc="Evaluating"):
         predictions = as_heads(model(prepare_input(images, model)))
         count = images.shape[0]
-        for i, (head, prediction, target) in enumerate(zip(tasks, predictions, targets, strict=True)):
+        labels = tuple(target.to(device, non_blocking=True) for target in targets)
+        if monitor is not None:
+            assert criterion is not None and loss_total is not None
+            focal, tversky = criterion(predictions, labels)
+            loss_total.add_(focal + tversky, alpha=count)
+            if seen == 0:
+                monitor.images(images, predictions, labels)
+        for i, (head, prediction, target) in enumerate(zip(tasks, predictions, labels, strict=True)):
             predicted = prediction[:, :, PAD_ROWS:-PAD_ROWS].argmax(dim=1)
-            actual = target.to(device, non_blocking=True).argmax(dim=1)
+            actual = target.argmax(dim=1)
             metrics = segmentation_metrics(predicted, actual, balanced=head == "LL" or task != "both")
             totals[i] += count * metrics
         seen += count
-    for head, (accuracy, iou, miou) in zip(tasks, (totals / seen).tolist(), strict=True):
+    means = totals / seen
+    if monitor is not None and loss_total is not None:
+        metrics = {"Validation/Loss": loss_total / seen}
+        for head, (accuracy, iou, miou) in zip(tasks, means, strict=True):
+            if head == "DA":
+                metrics["Validation/DA_mIoU"] = miou
+            else:
+                metrics.update({"Validation/LL_Accuracy": accuracy, "Validation/LL_IoU": iou})
+        monitor.validation(metrics)
+    for head, (accuracy, iou, miou) in zip(tasks, means.tolist(), strict=True):
         if head == "DA":
             print(f"Drivable Area: mIoU({miou:.3f})")
         else:
@@ -172,6 +201,13 @@ def evaluate(model: nn.Module, loader: DataLoader, task: TaskSelection, verbose:
 
 
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
+    if options.compile is None:
+        options = replace(options, compile=options.device.type == "cuda")
+    with ExitStack() as stack:
+        _train(options, hyp, stack)
+
+
+def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> None:
     data, device = options.data, options.device
     if options.compile and device.type != "cuda":
         raise ValueError("train --compile requires a CUDA device")
@@ -234,6 +270,20 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
             ema.updates += checkpoint.get("updates") or 0
     if start_epoch >= options.epochs:
         raise ValueError("--max-epochs must exceed the checkpoint's completed epoch count")
+    global_step = checkpoint.get("global_step", start_epoch * len(train_loader)) if checkpoint else 0
+    monitor = None
+    run_id = checkpoint.get("tensorboard_run_id") if checkpoint else None
+    if options.tensorboard:
+        from .monitor import TrainingMonitor
+
+        log_dir = options.tensorboard
+        if log_dir is True:
+            # Persist an ID, not a writable path supplied by a checkpoint.
+            run_id = int(run_id) if run_id is not None else time_ns()
+            log_dir = Path("runs") / f"{options.config}-{data.task}-{run_id}"
+        monitor = TrainingMonitor(log_dir, options.log_interval, device, data.task, step=global_step)
+        stack.callback(monitor.close)
+        print(f"TensorBoard: {log_dir}")
     options.save_dir.mkdir(parents=True, exist_ok=True)
 
     # Keep one scalar address across epochs so Dynamo does not specialize on each LR.
@@ -248,6 +298,8 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
                 group["lr"] = muon_lr if name == "muon" and muon_lr is not None else lr
         print(f"Epoch {epoch + 1}/{options.epochs} | Learning rate: {lr:g}")
         model.train()
+        if monitor is not None:
+            monitor.start_epoch(epoch + 1, lr)
         with tqdm(train_loader, disable=not data.verbose, desc="Training") as batches:
             for _, images, targets in batches:
                 for optimizer in optimizers.values():
@@ -262,19 +314,31 @@ def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
                 focal, tversky, loss = compute(images, labels)
                 scaler.scale(loss).backward()
                 optimizers["muon"].prepare_grads()
+                if monitor is not None and monitor.sample_update:
+                    for optimizer in optimizers.values():
+                        scaler.unscale_(optimizer)
+                    # Muon may reshape non-contiguous gradients into a separate buffer.
+                    monitor.before_update(optimizers["muon"].param_groups[0]["params"], other_params)
                 for optimizer in optimizers.values():
                     scaler.step(optimizer)
                 scaler.update()
                 if ema is not None:
                     ema.update()
+                global_step += 1
+                if monitor is not None:
+                    monitor.after_update(focal, tversky, loss, images.shape[0])
                 if data.verbose:
                     batches.set_postfix(focal=focal.item(), tversky=tversky.item(), loss=loss.item())
 
+        if monitor is not None:
+            monitor.end_epoch()
         export_model = ema.model if ema is not None else model
-        evaluate(export_model, val_loader, data.task, data.verbose)
+        evaluate(export_model, val_loader, data.task, data.verbose, monitor=monitor, criterion=criterion)
         torch.save(export_model.state_dict(), options.save_dir / f"model_{epoch}.pth")
         torch.save({
             "epoch": epoch + 1,
+            "global_step": global_step,
+            "tensorboard_run_id": run_id,
             "state_dict": model.state_dict(),
             "ema_state_dict": ema.model.state_dict() if ema is not None else None,
             "updates": int(ema.updates) if ema is not None else None,

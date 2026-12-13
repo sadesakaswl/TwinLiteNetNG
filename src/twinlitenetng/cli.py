@@ -47,8 +47,16 @@ def build_parser() -> argparse.ArgumentParser:
     training.add_argument("--save-dir", "--savedir", type=Path, default=Path("testv3"))
     training.add_argument("--hyp", type=Path, help="TOML file overriding default hyperparameters")
     training.add_argument("--resume", type=Path, help="resume from checkpoint.pth.tar")
-    training.add_argument("--ema", action="store_true", help="evaluate and export exponential moving average weights")
-    training.add_argument("--compile", action="store_true", help="use CUDA preprocessing and compile training forward, loss and backward")
+    training.add_argument("--ema", action=argparse.BooleanOptionalAction, default=True,
+                          help="evaluate and export EMA weights (default: enabled)")
+    training.add_argument("--compile", action=argparse.BooleanOptionalAction,
+                          help="compile training and use CUDA preprocessing (default: enabled on CUDA)")
+    logging = training.add_mutually_exclusive_group()
+    logging.add_argument("--tensorboard", type=Path, metavar="DIR", default=True,
+                         help="override the automatic TensorBoard directory under runs/")
+    logging.add_argument("--no-tensorboard", dest="tensorboard", action="store_false",
+                         help="disable TensorBoard logging")
+    training.add_argument("--log-interval", type=positive_int, default=100, help="training steps per TensorBoard window (default: 100)")
     inference.add_argument("--source", required=True, help="photo, directory, or quoted glob")
     inference.add_argument("--img-size", type=positive_int, default=640, help="resize the longest side before padding (default: 640)")
     inference.add_argument("--save-dir", type=Path, default=Path("inference/output"))
@@ -63,7 +71,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.command in {"train", "eval", "val"}:
             data = DataOptions(args.data_root, args.batch_size, args.num_workers, args.task, args.verbose)
         if args.command == "train":
-            options = TrainingOptions(args.config, data, device, args.max_epochs, args.save_dir, args.resume, args.ema, args.compile)
+            options = TrainingOptions(
+                args.config, data, device, args.max_epochs, args.save_dir, args.resume, args.ema, args.compile,
+                tensorboard=args.tensorboard, log_interval=args.log_interval,
+            )
             train(options, Hyperparameters.load(args.hyp))
         else:
             model = load_model(args.config, args.task, args.weight, device, args.half)

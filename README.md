@@ -110,25 +110,40 @@ Pass the dataset path with `--data-root` (default: `../bdd100k`). Each photo and
 ## Training
 
 ```sh
-uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --ema
-uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL --ema
+uv run twinlitenetng train --data-root /path/to/bdd100k --config nano
+uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL
 ```
 
 Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano` (default), `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
-For CUDA training, opt in with `--compile`:
+Training enables EMA and TensorBoard by default. CUDA training also enables `torch.compile` and GPU preprocessing automatically. CPU training stays eager; explicitly requesting `--compile` requires CUDA. Disable the features independently, for example:
 
 ```bash
-uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --device cuda --compile --ema
+uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --no-compile --no-ema --no-tensorboard
 ```
 
-Workers read and decode images and masks on CPU. The main process transfers pinned samples before resizing, augmentation, padding, and target construction. Warp, HSV, bilateral and Gaussian filtering run as separate dynamic-shape `@torch.compile` CUDA kernels. Sampled values are tensor inputs rather than Python constants, so changing gains or blur radii does not require a separate graph. Flip, crop, resizing, padding and label construction stay eager on CUDA. Random choices, file decoding, optimizer orchestration, logging and checkpoint I/O still use the host.
+In compiled training, workers read and decode images and masks on CPU. The main process transfers pinned samples before resizing, augmentation, padding, and target construction. Warp, HSV, bilateral and Gaussian filtering run as separate dynamic-shape `@torch.compile` CUDA kernels. Sampled values are tensor inputs rather than Python constants, so changing gains or blur radii does not require a separate graph. Flip, crop, resizing, padding and label construction stay eager on CUDA. Random choices, file decoding, optimizer orchestration, logging and checkpoint I/O still use the host.
 
 `@torch.compile(mode="reduce-overhead")` covers normalization, the network, focal/Tversky losses, and their AOTAutograd backward. The native Muon update is compiled separately without CUDA graph replay to protect backward gradient storage. AdamW uses its fused CUDA implementation. With `--ema`, a separate full graph updates the CUDA step counter, decay schedule and floating-point shadow weights, including BatchNorm running statistics. The checkpoint still stores an integer update count. EMA and augmentation disable CUDA graph replay because they mutate persistent state or return data needed by later calls. Validation metrics stay on device. Training still saves the original model keys and can resume with or without `--compile`.
 
 Compilation and graph capture cost time and memory. The training objective and Muon update each require a full graph (`fullgraph=True`). A short final batch runs the objective and backward eagerly on CUDA instead of specializing another graph, padding, or dropping samples. If the entire dataset is smaller than the requested batch, its actual size is the compiled size. A new training run (including resume) creates a new optimizer and may compile or capture again. Full-resolution transfers can increase pinned memory use; reduce `--num-workers` or `--batch-size` if needed. Avoid `--verbose` when timing because scalar logging synchronizes CUDA. Run `TWIN_TEST_COMPILE=1 uv run python -m unittest discover -s tests` to include the CUDA training/resume integration test.
 
 All configurations use `torch.optim.Muon` for linear, convolutional (including depthwise and ECA convolutions) and gate slope weights. Kernels keep their original model shapes; the optimizer uses shared-storage `[weight.shape[0], -1]` matrices and reshapes gradients before unscaling. This gives one row per filter for standard and depthwise convolutions and a column vector for `gate_scale`. AdamW handles normalization parameters, residual LayerScale and all biases. Both optimizers follow the same learning-rate schedule.
+
+### TensorBoard
+
+Each new training run gets a separate `runs/<config>-<task>-<id>` directory. Override it with `--tensorboard DIR` or disable logging with `--no-tensorboard`. For example:
+
+```bash
+uv run twinlitenetng train --data-root /path/to/bdd100k --config large --batch-size 6
+
+# In a second terminal:
+uv run tensorboard --logdir runs
+```
+
+`--log-interval` defaults to 100 training steps. Compare windowed total, focal and Tversky loss with validation DA mIoU and LL IoU rather than judging individual noisy batches. Gradient and update statistics are sampled, not averaged over every step. Timing includes data loading and initial compilation, so use later windows to compare throughput. Leave `--verbose` off to avoid synchronizing loss values every batch.
+
+Validation logs loss, task metrics and examples from the first validation batch each epoch, using EMA weights when enabled. `--resume` restores the automatic run ID and step counter. If using a custom directory, pass the same `--tensorboard DIR` again. For older checkpoints the initial step is estimated from completed epochs and the current loader length.
 
 ### Muon architecture
 
