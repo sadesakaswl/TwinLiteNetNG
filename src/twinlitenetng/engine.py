@@ -281,7 +281,8 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     muon_lr = torch.tensor(hyp.lr, device=device) if options.compile else None
 
     for epoch in range(start_epoch, options.epochs):
-        lr = round(hyp.lr * (1 - epoch / options.epochs) ** 1.5, 8)
+        progress = epoch / max(1, options.epochs - 1)
+        lr = hyp.lr * (1 + math.cos(math.pi * progress)) / 2
         if muon_lr is not None:
             muon_lr.fill_(lr)
         for name, optimizer in optimizers.items():
