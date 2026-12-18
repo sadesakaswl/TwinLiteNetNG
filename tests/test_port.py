@@ -232,13 +232,19 @@ class PortTests(unittest.TestCase):
                 self.assertEqual(read_photo(photos / "photo.jpg").shape, (3, 720, 1280))
             model_dir = out / "nano" / "both"
             checkpoint_path = model_dir / "checkpoint.pth.tar"
+            self.assertEqual(torch.load(checkpoint_path, weights_only=True)["lr"], 0.0005)
             resume_hyp = root / "resume-hyp.toml"
             resume_hyp.write_text(hyp.read_text() + "\nmuon_momentum = 0.8\n")
-            main(["train", "--no-tensorboard", *common, "--config", "nano", "--max-epochs", "2", "--ema",
-                  "--save-dir", str(model_dir), "--resume", str(checkpoint_path), "--hyp", str(resume_hyp)])
+            with redirect_stdout(io.StringIO()) as output:
+                main(["train", "--no-tensorboard", *common, "--config", "nano", "--max-epochs", "3", "--ema",
+                      "--save-dir", str(model_dir), "--resume", str(checkpoint_path), "--hyp", str(resume_hyp)])
+            self.assertIn("Epoch 2/3 | Learning rate: 0.00025", output.getvalue())
             checkpoint = torch.load(checkpoint_path, weights_only=True)
-            self.assertEqual(checkpoint["epoch"], 2)
-            self.assertEqual(checkpoint["updates"], 2)
+            self.assertEqual(checkpoint["epoch"], 3)
+            self.assertEqual(checkpoint["lr"], 0.0)
+            for optimizer in checkpoint["optimizers"].values():
+                self.assertEqual(optimizer["param_groups"][0]["lr"], checkpoint["lr"])
+            self.assertEqual(checkpoint["updates"], 3)
             self.assertEqual(checkpoint["muon_layout"], "kernel_rows_v1")
             self.assertEqual(checkpoint["optimizers"].keys(), {"muon", "adamw"})
             self.assertEqual(checkpoint["optimizers"]["muon"]["param_groups"][0]["momentum"], 0.95)
@@ -248,7 +254,7 @@ class PortTests(unittest.TestCase):
             self.assertTrue(all(state["momentum_buffer"].ndim == 2 for state in muon_state))
             adamw_state = checkpoint["optimizers"]["adamw"]["state"].values()
             self.assertTrue(adamw_state)
-            self.assertTrue(all(state["step"].item() == 2 for state in adamw_state))
+            self.assertTrue(all(state["step"].item() == 3 for state in adamw_state))
             model = load_model("nano", "both", checkpoint_path, torch.device("cpu"), False)
             muon_params, adamw_params = split_parameters(model)
             self.assertEqual(len(muon_state), len(muon_params))
