@@ -195,7 +195,7 @@ class SwiGLU(nn.Module):
 
     def __init__(self, channels: int) -> None:
         super().__init__()
-        hidden = round(4 * channels / 3)
+        hidden = channels
         self.gate = nn.Linear(channels, hidden, bias=False)
         self.value = nn.Linear(channels, hidden, bias=False)
         self.proj = nn.Linear(hidden, channels, bias=False)

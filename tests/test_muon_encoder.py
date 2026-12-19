@@ -100,7 +100,7 @@ class MuonEncoderTests(unittest.TestCase):
         linears = [module for module in swiglu.modules() if isinstance(module, nn.Linear)]
         self.assertEqual(len(linears), 3)
         self.assertTrue(all(layer.bias is None for layer in linears))
-        self.assertEqual([layer.weight.shape for layer in linears], [(11, 8), (11, 8), (8, 11)])
+        self.assertEqual([layer.weight.shape for layer in linears], [(8, 8), (8, 8), (8, 8)])
         self.assertIsInstance(block.layer_scale, nn.Parameter)
         torch.testing.assert_close(block.layer_scale, torch.full((channels,), 0.1))
 
@@ -121,6 +121,21 @@ class MuonEncoderTests(unittest.TestCase):
             self.assertIsNotNone(param.grad)
             self.assertTrue(torch.isfinite(param.grad).all())
             self.assertTrue(param.grad.abs().sum() > 0)
+
+    def test_swiglu_default_hidden_width_is_input_width(self) -> None:
+        for channels in (4, 8, 16, 32):
+            with self.subTest(channels=channels):
+                swiglu = SpatialChannelMixer(channels).mlp[1]
+                self.assertEqual(swiglu.gate.weight.shape, (channels, channels))
+                self.assertEqual(swiglu.value.weight.shape, (channels, channels))
+                self.assertEqual(swiglu.proj.weight.shape, (channels, channels))
+                x = torch.randn(2, 3, 5, channels)
+                output = swiglu(x)
+                expected = swiglu.proj(
+                    nn.functional.silu(swiglu.gate(x)) * swiglu.value(x)
+                )
+                torch.testing.assert_close(output, expected)
+                self.assertEqual(output.shape, x.shape)
 
     def test_dual_head_muon_nano_parameter_budget(self) -> None:
         model = TwinLiteNetPlus("nano")
