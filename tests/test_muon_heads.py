@@ -16,7 +16,7 @@ class MuonHeadTests(unittest.TestCase):
         self.assertEqual(default.decoder.fine.spatial.kernel_size, (3, 3))
         for task, twin_head, kernel in (
             ("DA", twin.decoder_da, (3, 3)),
-            ("LL", twin.decoder_ll, (5, 1)),
+            ("LL", twin.decoder_ll, (5, 3)),
         ):
             with self.subTest(task=task):
                 single = create_model("nano", task, device)
