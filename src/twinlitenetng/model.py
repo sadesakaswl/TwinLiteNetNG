@@ -165,12 +165,10 @@ class SpatialLinear(nn.Module):
 class SplitSpatialMixer(nn.Module):
     """Keep one channel split local and filter the other three spatially.
 
-    The three depthwise 3x3 branches use dilations 1, 2 and 3. This changes the
-    branch weights and is not checkpoint-compatible with the former 1x7/7x1
-    branches.
+    Each depthwise 3x3 branch uses its stage's dilation as padding.
     """
 
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, dilations: tuple[int, int, int] = (1, 2, 4)) -> None:
         super().__init__()
         width = channels // 4
         if width == 0:
@@ -181,7 +179,7 @@ class SplitSpatialMixer(nn.Module):
             *(
                 nn.Conv2d(width, width, 3, padding=dilation, dilation=dilation,
                           groups=width, bias=False)
-                for dilation in (1, 2, 3)
+                for dilation in dilations
             ),
         ])
 
@@ -207,11 +205,14 @@ class SwiGLU(nn.Module):
 class SpatialChannelMixer(nn.Module):
     """Mix nearby pixels with AdamW and channels with three Muon matrices."""
 
-    def __init__(self, channels: int, *, use_eca: bool = False, drop_path: float = 0.0) -> None:
+    def __init__(
+        self, channels: int, *, dilations: tuple[int, int, int] = (1, 2, 4),
+        use_eca: bool = False, drop_path: float = 0.0,
+    ) -> None:
         super().__init__()
         from torchvision.ops import StochasticDepth
 
-        self.spatial = SplitSpatialMixer(channels)
+        self.spatial = SplitSpatialMixer(channels, dilations)
         self.mlp = nn.Sequential(nn.RMSNorm(channels, eps=1e-6), SwiGLU(channels))
         # Damp the residual without making it negligible in a shallow stage.
         self.layer_scale = nn.Parameter(torch.full((channels,), 0.1))
@@ -242,21 +243,21 @@ class Encoder(nn.Module):
         self.b1 = SpatialLinear(channels[0] + CHANNELS, channels[1])
         self.level2_0 = SpatialLinear(channels[1], channels[2], stride=2)
 
-        def make_stage(width: int, depth: int) -> nn.ModuleList:
+        def make_stage(width: int, depth: int, dilations: tuple[int, int, int]) -> nn.ModuleList:
             return nn.ModuleList(
                 SpatialChannelMixer(
-                    width,
+                    width, dilations=dilations,
                     use_eca=i == depth - 1,
                     drop_path=0.1 * i / max(depth - 1, 1),
                 )
                 for i in range(depth)
             )
 
-        self.level2 = make_stage(channels[2], model_cfg["p"])
+        self.level2 = make_stage(channels[2], model_cfg["p"], (1, 2, 4))
         coarse_width = channels[3] + CHANNELS
         self.b2 = SpatialLinear(coarse_width, coarse_width)
         self.level3_0 = SpatialLinear(coarse_width, channels[3], stride=2)
-        self.level3 = make_stage(channels[3], model_cfg["q"])
+        self.level3 = make_stage(channels[3], model_cfg["q"], (1, 4, 8))
         self.b3 = SpatialLinear(channels[4], channels[2])
 
     def forward(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
