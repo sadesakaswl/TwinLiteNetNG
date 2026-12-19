@@ -155,7 +155,9 @@ All sizes use hybrid normalization: the stem, encoder spatial projections and CA
 
 The decoder shares learned skip features between heads. At 1/4 resolution each head predicts a gate from both decoder and skip features and applies it to a linear projection of the skip. At 1/2 resolution a cheaper channel-wise gate avoids a second high-resolution linear fusion. The final depthwise refinement uses a 3×3 kernel for drivable area and a vertical 5×1 kernel for lane lines. The final per-pixel `nn.Linear` is equivalent to a 1×1 convolution. Muon updates its weight and AdamW updates its bias. CAAM uses PyTorch SDPA with `scale=1.0` to preserve the original attention formula across all variants.
 
-Use the same model size and task for resume, evaluation, and inference. Only weights matching the current hybrid normalization and linear classifiers are supported. Older BatchNorm and convolutional classifier checkpoints are not converted.
+The lane head learns its final 2× upsampling: its classifier predicts `2 × 4` subpixel logits at half resolution and `PixelShuffle(2)` rearranges them, cropping the extra row or column for odd input dimensions. This changes the lane classifier weight shape and is not checkpoint-compatible with the former bilinear-upsampled lane classifier. The drivable-area head keeps the half-resolution classifier followed by bilinear upsampling.
+
+Use the same model size and task for resume, evaluation, and inference. Only weights matching the current hybrid normalization, linear classifiers, and lane PixelShuffle decoder are supported. Older BatchNorm, convolutional classifier, and pre-PixelShuffle lane checkpoints are not converted.
 
 Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training. Resume requires both Muon and AdamW optimizer states.
 

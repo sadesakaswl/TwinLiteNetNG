@@ -44,7 +44,12 @@ class MuonHeadTests(unittest.TestCase):
                 heads = (model.decoder_da, model.decoder_ll) if task == "both" else (model.decoder,)
                 for head in heads:
                     self.assertIsInstance(head.classifier, nn.Linear)
-                    self.assertEqual(head.classifier.out_features, 2)
+                    self.assertEqual(head.classifier.out_features, 8 if head.directional else 2)
+                    if head.directional:
+                        self.assertIsInstance(head.pixel_shuffle, nn.PixelShuffle)
+                        self.assertEqual(head.pixel_shuffle.upscale_factor, 2)
+                    else:
+                        self.assertFalse(hasattr(head, "pixel_shuffle"))
 
     def test_strict_load_rejects_convolution_classifier_weights(self) -> None:
         device = torch.device("cpu")
