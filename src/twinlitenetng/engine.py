@@ -117,6 +117,7 @@ class TrainingOptions:
     compile: bool | None = None
     tensorboard: Path | bool = True
     log_interval: int = 100
+    mega: bool = False
 
 
 class ModelEMA:
@@ -202,7 +203,13 @@ def evaluate(
 
 
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
-    if options.compile is None:
+    if options.mega:
+        from .mega import validate
+
+        validate(options.config, options.data.task, options.device, compile=options.compile, hyp=hyp)
+        if not 1 <= options.data.batch_size <= 64:
+            raise ValueError("--mega requires --batch-size between 1 and 64")
+    elif options.compile is None:
         options = replace(options, compile=options.device.type == "cuda")
     with ExitStack() as stack:
         _train(options, hyp, stack)
@@ -217,10 +224,14 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
         if not {"epoch", "state_dict", "optimizers"} <= checkpoint.keys():
             raise ValueError("--resume requires a training checkpoint with Muon and AdamW optimizer states")
+        if checkpoint.get("muon_layout", "kernel_rows_v1") != "kernel_rows_v1":
+            raise ValueError("--resume requires the kernel_rows_v1 Muon parameter layout")
     model = create_model(options.config, data.task, device)
     total_params = sum(p.numel() for p in model.parameters())
-    train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
-    val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
+    # With --mega, None keeps GPU preprocessing; --no-compile opts out of it.
+    cuda_transforms = options.compile is not False
+    train_loader = data.loader("train", hyp, device, cuda_transforms=cuda_transforms)
+    val_loader = data.loader("val", hyp, device, cuda_transforms=cuda_transforms)
     from .training import CompiledMuon, MatrixMuon, TrainingObjective, split_parameters
 
     criterion = SegmentationLoss(hyp, data.task).to(device)
@@ -241,7 +252,7 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             fused=True if options.compile else None,
         ),
     }
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and not options.mega)
     ema = ModelEMA(model, compile=options.compile) if options.ema else None
     start_epoch = 0
     if checkpoint is not None:
@@ -261,6 +272,12 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             ema.updates += checkpoint.get("updates") or 0
     if start_epoch >= options.epochs:
         raise ValueError("--max-epochs must exceed the checkpoint's completed epoch count")
+    mega = None
+    if options.mega:
+        from .mega import MegaInference, MegaTrainer
+
+        mega = MegaTrainer(model, full_batch, optimizers)
+        print("CUDA megakernel: FP32 Nano + BF16 Muon orthogonalization")
     global_step = checkpoint.get("global_step", start_epoch * len(train_loader)) if checkpoint else 0
     monitor = None
     run_id = checkpoint.get("tensorboard_run_id") if checkpoint else None
@@ -296,19 +313,22 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             for _, images, targets in batches:
                 images = images.to(device, non_blocking=True)
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
-                # Avoid specializing a second graph for the short final batch.
-                compute = full_objective if images.shape[0] == full_batch else objective
-                focal, tversky, loss = compute(images, labels)
-                scaler.scale(loss).backward()
-                optimizers["muon"].prepare_grads()
-                if monitor is not None and monitor.sample_update:
+                if mega is not None:
+                    focal, tversky, loss = mega.train_batch(images, labels, lr, monitor)
+                else:
+                    # Avoid specializing a second graph for the short final batch.
+                    compute = full_objective if images.shape[0] == full_batch else objective
+                    focal, tversky, loss = compute(images, labels)
+                    scaler.scale(loss).backward()
+                    optimizers["muon"].prepare_grads()
+                    if monitor is not None and monitor.sample_update:
+                        for optimizer in optimizers.values():
+                            scaler.unscale_(optimizer)
+                        # Muon may reshape non-contiguous gradients into a separate buffer.
+                        monitor.before_update(optimizers["muon"].param_groups[0]["params"], other_params)
                     for optimizer in optimizers.values():
-                        scaler.unscale_(optimizer)
-                    # Muon may reshape non-contiguous gradients into a separate buffer.
-                    monitor.before_update(optimizers["muon"].param_groups[0]["params"], other_params)
-                for optimizer in optimizers.values():
-                    scaler.step(optimizer)
-                scaler.update()
+                        scaler.step(optimizer)
+                    scaler.update()
                 if ema is not None:
                     ema.update()
                 global_step += 1
@@ -324,7 +344,10 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         if monitor is not None:
             monitor.end_epoch()
         export_model = ema.model if ema is not None else model
-        evaluate(export_model, val_loader, data.task, data.verbose, monitor=monitor, criterion=criterion)
+        if mega is not None:
+            mega.finish_epoch()
+        evaluate(MegaInference(export_model, library=mega.library) if mega is not None else export_model,
+                 val_loader, data.task, data.verbose, monitor=monitor, criterion=criterion)
         torch.save(export_model.state_dict(), options.save_dir / f"model_{epoch}.pth")
         torch.save({
             "epoch": epoch + 1,
@@ -334,7 +357,9 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             "ema_state_dict": ema.model.state_dict() if ema is not None else None,
             "updates": int(ema.updates) if ema is not None else None,
             "muon_layout": "kernel_rows_v1",
-            "optimizers": {name: optimizer.state_dict() for name, optimizer in optimizers.items()},
+            "optimizers": mega.state_dicts() if mega is not None else {
+                name: optimizer.state_dict() for name, optimizer in optimizers.items()
+            },
             "scaler": scaler.state_dict(),
             "lr": lr,
         }, options.save_dir / "checkpoint.pth.tar")

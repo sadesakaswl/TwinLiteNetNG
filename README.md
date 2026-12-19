@@ -130,6 +130,20 @@ Compilation costs time and memory. The training objective and Muon update each r
 
 All configurations use `torch.optim.Muon` for linear, convolutional (including depthwise and ECA convolutions) and gate slope weights. Kernels keep their original model shapes; the optimizer uses shared-storage `[weight.shape[0], -1]` matrices and reshapes gradients before unscaling. This gives one row per filter for standard and depthwise convolutions and a column vector for `gate_scale`. AdamW handles normalization parameters, residual LayerScale and all biases. Both optimizers use the same epoch-based cosine decay schedule with no warmup. `lr` in the hyperparameter TOML sets the first epoch's rate (default `0.0005`), and the rate reaches exactly zero on the last epoch specified by `--max-epochs`. A single-epoch run uses the initial rate. Resume uses the next epoch's position on the cosine curve; changing `--max-epochs` when resuming changes the curve.
 
+### Optional CUDA megakernel
+
+`--mega` runs the dual-head Wide-8 Nano model on Linux with an NVIDIA GPU (SM 80+, cooperative launch) and `nvcc` on `PATH`. The first run builds the CUDA sources in [src/twinlitenetng/mega](src/twinlitenetng/mega) and caches the library under the Torch Hub directory. Tested on RTX 4060. Without `--mega` the usual PyTorch paths are unchanged.
+
+```bash
+uv run twinlitenetng train --mega --data-root /path/to/bdd100k --batch-size 8 --save-dir runs/nano
+uv run twinlitenetng eval --mega --data-root /path/to/bdd100k --weight runs/nano/checkpoint.pth.tar
+uv run twinlitenetng infer --mega --source /path/to/photos --weight runs/nano/checkpoint.pth.tar
+```
+
+- Requires `--config nano --task both` (the defaults), batch size 1–64 and **384×640 after padding**. Omit `--mega` for photos that letterbox to other shapes. Do not combine with `--compile`, `--half` or `--fuse`.
+- The kernel runs forward, focal/Tversky losses, backward and Muon + AdamW in one cooperative launch. Model math is FP32 without GradScaler; only Muon orthogonalization uses BF16 like `torch.optim.Muon`. Loss and optimizer settings must match their defaults, except the learning rate. Augmentations and cosine scheduling remain configurable. The short final batch uses its own plan without dropping or padding samples.
+- Preprocessing, weight synchronization, EMA, TensorBoard, validation metrics and checkpoint I/O remain outside the launch. Training uses CUDA preprocessing by default; `--no-compile` selects CPU preprocessing. `--resume` uses the ordinary model and optimizer checkpoint format. Expect numerical differences, not bit-identical training.
+
 ### TensorBoard
 
 Each new training run gets a separate `runs/<config>-<task>-<id>` directory. Override it with `--tensorboard DIR` or disable logging with `--no-tensorboard`. For example:

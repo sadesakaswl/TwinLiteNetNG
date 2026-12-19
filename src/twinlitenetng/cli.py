@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--config", choices=tuple(MODEL_CONFIGS), default="nano", help="Muon model size (default: nano)")
         command.add_argument("--task", choices=TASKS, default="both", help="DA: drivable area; LL: lane lines (default: both)")
         command.add_argument("--device", default="auto", help="auto (default), cpu, cuda, or cuda:N")
+        command.add_argument("--mega", action="store_true", help="use the CUDA megakernel (Nano, both, 384x640, FP32)")
     for command in (training, evaluation):
         command.add_argument("--data-root", type=Path, default=Path("../bdd100k"), help="BDD100K root (default: ../bdd100k)")
         command.add_argument("--batch-size", "--batch_size", type=positive_int, default=16)
@@ -74,12 +75,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.command == "train":
             options = TrainingOptions(
                 args.config, data, device, args.max_epochs, args.save_dir, args.resume, args.ema, args.compile,
-                tensorboard=args.tensorboard, log_interval=args.log_interval,
+                tensorboard=args.tensorboard, log_interval=args.log_interval, mega=args.mega,
             )
             train(options, Hyperparameters.load(args.hyp))
         else:
+            if args.mega:
+                from .mega import MegaInference, validate
+
+                validate(args.config, args.task, device, compile=args.compile, half=args.half, fuse=args.fuse)
             model = load_model(args.config, args.task, args.weight, device, args.half, fuse=args.fuse)
-            if args.compile:
+            if args.mega:
+                model = MegaInference(model)
+            elif args.compile:
                 from .deploy import CompiledInference
 
                 model = CompiledInference(model).eval()
