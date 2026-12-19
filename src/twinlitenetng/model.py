@@ -276,17 +276,47 @@ class Encoder(nn.Module):
 
 
 class MuonSkipProjection(nn.Module):
-    """Compress learned encoder taps per pixel, once even for the twin heads."""
+    """Compress learned encoder taps per pixel with a shared coarse projection.
 
-    def __init__(self, channels: tuple[int, int, int, int, int]) -> None:
+    Dual-task models pass ``fine_tasks`` to create one fine projection per task;
+    single-task models keep a single ``fine`` projection.
+    """
+
+    def __init__(
+        self, channels: tuple[int, int, int, int, int], *, fine_tasks: tuple[str, ...] = (),
+    ) -> None:
         super().__init__()
-        self.fine = nn.Linear(channels[1], min(channels[0], 8), bias=False)
+        if len(set(fine_tasks)) != len(fine_tasks):
+            raise ValueError(f"duplicate fine projection tasks: {fine_tasks}")
+        self.fine_tasks = fine_tasks
+        if fine_tasks:
+            for task in fine_tasks:
+                self.add_module(
+                    f"fine_{task}", nn.Linear(channels[1], min(channels[0], 8), bias=False),
+                )
+        else:
+            self.fine = nn.Linear(channels[1], min(channels[0], 8), bias=False)
         self.coarse = nn.Linear(channels[3] + CHANNELS, channels[0], bias=False)
 
-    def forward(self, fine: Tensor, coarse: Tensor) -> tuple[Tensor, Tensor]:
-        fine = self.fine(fine.movedim(1, -1)).movedim(-1, 1)
-        coarse = self.coarse(coarse.movedim(1, -1)).movedim(-1, 1)
-        return fine, coarse
+    def _fine_projection(self, task: str | None) -> nn.Linear:
+        if not self.fine_tasks:
+            if task is not None:
+                raise ValueError("single-task skip projection does not accept a task")
+            return self.fine
+        if task is None:
+            raise ValueError(f"task is required; expected one of {self.fine_tasks}")
+        if task not in self.fine_tasks:
+            raise ValueError(f"unknown fine projection task {task!r}; expected one of {self.fine_tasks}")
+        return getattr(self, f"fine_{task}")
+
+    def project_fine(self, fine: Tensor, task: str | None = None) -> Tensor:
+        return self._fine_projection(task)(fine.movedim(1, -1)).movedim(-1, 1)
+
+    def project_coarse(self, coarse: Tensor) -> Tensor:
+        return self.coarse(coarse.movedim(1, -1)).movedim(-1, 1)
+
+    def forward(self, fine: Tensor, coarse: Tensor, task: str | None = None) -> tuple[Tensor, Tensor]:
+        return self.project_fine(fine, task), self.project_coarse(coarse)
 
 
 class MuonUpBlock(nn.Module):
@@ -355,18 +385,22 @@ class MuonDecoder(nn.Module):
 
 
 class _LiteNetBase(nn.Module):
-    def __init__(self, config: str) -> None:
+    def __init__(self, config: str, *, fine_tasks: tuple[str, ...] = ()) -> None:
         super().__init__()
         self.channels = MODEL_CONFIGS[config]["channels"]
         width = self.channels[2]
         self.encoder = Encoder(config)
         self.caam = CAAM(width, width, (2, 4))
         self.conv_caam = LinearCAAMProjection(width, self.channels[1])
-        self.skip_projection = MuonSkipProjection(self.channels)
+        self.skip_projection = MuonSkipProjection(self.channels, fine_tasks=fine_tasks)
 
-    def _features(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    def _encoder_features(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         encoded, fine, coarse = self.encoder(input)
         features = self.conv_caam(self.caam(encoded))
+        return features, fine, coarse
+
+    def _features(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        features, fine, coarse = self._encoder_features(input)
         fine, coarse = self.skip_projection(fine, coarse)
         return features, fine, coarse
 
@@ -383,11 +417,17 @@ class SingleLiteNetPlus(_LiteNetBase):
 
 class TwinLiteNetPlus(_LiteNetBase):
     def __init__(self, config: str = "nano") -> None:
-        super().__init__(config)
+        super().__init__(config, fine_tasks=("da", "ll"))
         self.decoder_da = MuonDecoder(self.channels)
         self.decoder_ll = MuonDecoder(self.channels, directional=True)
 
     def forward(self, input: Tensor) -> tuple[Tensor, Tensor]:
-        features, fine, coarse = self._features(input)
+        features, fine, coarse = self._encoder_features(input)
         size = (input.size(-2), input.size(-1))
-        return self.decoder_da(features, fine, coarse, size), self.decoder_ll(features, fine, coarse, size)
+        coarse = self.skip_projection.project_coarse(coarse)
+        da_fine = self.skip_projection.project_fine(fine, "da")
+        ll_fine = self.skip_projection.project_fine(fine, "ll")
+        return (
+            self.decoder_da(features, da_fine, coarse, size),
+            self.decoder_ll(features, ll_fine, coarse, size),
+        )
