@@ -188,6 +188,17 @@ class PortTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 1)
             self.assertIn("--resume requires a training checkpoint with Muon and AdamW optimizer states", stderr.getvalue())
 
+    def test_resume_rejects_incompatible_muon_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "incompatible.pth.tar"
+            torch.save({"epoch": 1, "state_dict": {}, "optimizers": {}, "muon_layout": "wrong"}, path)
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                main(["train", "--no-tensorboard", "--device", "cpu", "--config", "nano",
+                      "--data-root", temp, "--resume", str(path)])
+            self.assertEqual(error.exception.code, 1)
+            self.assertIn("--resume requires the kernel_rows_v1 Muon parameter layout", stderr.getvalue())
+
     def test_training_evaluation_and_inference_on_cpu(self) -> None:
         old_threads = torch.get_num_threads()
         torch.set_num_threads(1)

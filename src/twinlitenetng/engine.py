@@ -212,6 +212,8 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
         if not {"epoch", "state_dict", "optimizers"} <= checkpoint.keys():
             raise ValueError("--resume requires a training checkpoint with Muon and AdamW optimizer states")
+        if checkpoint.get("muon_layout", "kernel_rows_v1") != "kernel_rows_v1":
+            raise ValueError("--resume requires the kernel_rows_v1 Muon parameter layout")
     model = create_model(options.config, data.task, device)
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
