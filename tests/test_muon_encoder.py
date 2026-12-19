@@ -35,11 +35,12 @@ class MuonEncoderTests(unittest.TestCase):
                     self.assertTrue(all(block.eca is None for block in stage[:-1]))
                     self.assertIsInstance(stage[-1].eca, nn.Conv1d)
 
-    def assert_depthwise(self, conv, kernel_size, stride, padding) -> None:
+    def assert_depthwise(self, conv, kernel_size, stride, padding, dilation=1) -> None:
         self.assertIsInstance(conv, nn.Conv2d)
         self.assertEqual(conv.kernel_size, kernel_size)
         self.assertEqual(conv.stride, stride)
         self.assertEqual(conv.padding, padding)
+        self.assertEqual(conv.dilation, (dilation, dilation))
         self.assertEqual(conv.groups, conv.in_channels)
         self.assertEqual(conv.out_channels, conv.in_channels)
         self.assertIsNone(conv.bias)
@@ -59,23 +60,36 @@ class MuonEncoderTests(unittest.TestCase):
 
     def test_spatial_mixer_filters_separate_channel_splits(self) -> None:
         spatial = SpatialChannelMixer(9).spatial
-        identity, square, horizontal, vertical = spatial.branches
+        identity, dilation1, dilation2, dilation3 = spatial.branches
         self.assertIsInstance(identity, nn.Identity)
-        self.assert_depthwise(square, (3, 3), (1, 1), (1, 1))
-        self.assert_depthwise(horizontal, (1, 7), (1, 1), (0, 3))
-        self.assert_depthwise(vertical, (7, 1), (1, 1), (3, 0))
+        self.assert_depthwise(dilation1, (3, 3), (1, 1), (1, 1), dilation=1)
+        self.assert_depthwise(dilation2, (3, 3), (1, 1), (2, 2), dilation=2)
+        self.assert_depthwise(dilation3, (3, 3), (1, 1), (3, 3), dilation=3)
 
         x = torch.zeros(1, 9, 7, 7)
         impulse = torch.arange(1, 10, dtype=x.dtype)
         x[0, :, 3, 3] = impulse
         expected = x.clone()
         expected[0, 3:5, 2:5, 2:5] = impulse[3:5, None, None]
-        expected[0, 5:7, 3, :] = impulse[5:7, None]
-        expected[0, 7:, :, 3] = impulse[7:, None]
+        expected[0, 5:7, 1:6:2, 1:6:2] = impulse[5:7, None, None]
+        expected[0, 7:, 0:7:3, 0:7:3] = impulse[7:, None, None]
         with torch.no_grad():
-            for conv in (square, horizontal, vertical):
+            for conv in (dilation1, dilation2, dilation3):
                 conv.weight.fill_(1)
             torch.testing.assert_close(spatial(x), expected)
+
+    def test_split_spatial_mixer_preserves_shapes_and_branch_config(self) -> None:
+        for channels in (4, 9, 10, 16):
+            with self.subTest(channels=channels):
+                mixer = SpatialChannelMixer(channels).spatial
+                width = channels // 4
+                self.assertEqual(mixer.split_sizes, (channels - 3 * width, width, width, width))
+                for dilation, conv in zip((1, 2, 3), mixer.branches[1:], strict=True):
+                    self.assert_depthwise(conv, (3, 3), (1, 1), (dilation, dilation), dilation)
+                    self.assertEqual(conv.in_channels, width)
+                    self.assertEqual(conv.groups, width)
+                output = mixer(torch.randn(2, channels, 5, 7))
+                self.assertEqual(output.shape, (2, channels, 5, 7))
 
     def test_mixer_gates_and_scales_the_residual_before_drop_path(self) -> None:
         channels = 8

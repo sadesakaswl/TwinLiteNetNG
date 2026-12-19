@@ -163,7 +163,12 @@ class SpatialLinear(nn.Module):
 
 
 class SplitSpatialMixer(nn.Module):
-    """Keep one channel split local and filter the other three spatially."""
+    """Keep one channel split local and filter the other three spatially.
+
+    The three depthwise 3x3 branches use dilations 1, 2 and 3. This changes the
+    branch weights and is not checkpoint-compatible with the former 1x7/7x1
+    branches.
+    """
 
     def __init__(self, channels: int) -> None:
         super().__init__()
@@ -173,9 +178,11 @@ class SplitSpatialMixer(nn.Module):
         self.split_sizes = (channels - 3 * width, width, width, width)
         self.branches = nn.ModuleList([
             nn.Identity(),
-            nn.Conv2d(width, width, 3, padding=1, groups=width, bias=False),
-            nn.Conv2d(width, width, (1, 7), padding=(0, 3), groups=width, bias=False),
-            nn.Conv2d(width, width, (7, 1), padding=(3, 0), groups=width, bias=False),
+            *(
+                nn.Conv2d(width, width, 3, padding=dilation, dilation=dilation,
+                          groups=width, bias=False)
+                for dilation in (1, 2, 3)
+            ),
         ])
 
     def forward(self, x: Tensor) -> Tensor:
