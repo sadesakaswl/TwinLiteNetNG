@@ -29,9 +29,12 @@ class MuonEncoderTests(unittest.TestCase):
                     vertical, horizontal = block.spatial
                     self.assert_depthwise(vertical, (7, 1), (2, 1), (3, 0))
                     self.assert_depthwise(horizontal, (1, 7), (1, 2), (0, 3))
-                for stage in (encoder.level2, encoder.level3):
+                for stage, rates in ((encoder.level2, (1, 2, 4)), (encoder.level3, (1, 4, 8))):
                     for block in stage:
                         self.assertIsInstance(block, SpatialChannelMixer)
+                        self.assertIsInstance(block.spatial.branches[0], nn.Identity)
+                        for conv, d in zip(block.spatial.branches[1:], rates, strict=True):
+                            self.assert_depthwise(conv, (3, 3), (1, 1), (d, d), dilation=d)
                     self.assertTrue(all(block.eca is None for block in stage[:-1]))
                     self.assertIsInstance(stage[-1].eca, nn.Conv1d)
 
@@ -60,21 +63,21 @@ class MuonEncoderTests(unittest.TestCase):
 
     def test_spatial_mixer_filters_separate_channel_splits(self) -> None:
         spatial = SpatialChannelMixer(9).spatial
-        identity, dilation1, dilation2, dilation3 = spatial.branches
+        identity, dilation1, dilation2, dilation4 = spatial.branches
         self.assertIsInstance(identity, nn.Identity)
         self.assert_depthwise(dilation1, (3, 3), (1, 1), (1, 1), dilation=1)
         self.assert_depthwise(dilation2, (3, 3), (1, 1), (2, 2), dilation=2)
-        self.assert_depthwise(dilation3, (3, 3), (1, 1), (3, 3), dilation=3)
+        self.assert_depthwise(dilation4, (3, 3), (1, 1), (4, 4), dilation=4)
 
-        x = torch.zeros(1, 9, 7, 7)
+        x = torch.zeros(1, 9, 9, 9)
         impulse = torch.arange(1, 10, dtype=x.dtype)
-        x[0, :, 3, 3] = impulse
+        x[0, :, 4, 4] = impulse
         expected = x.clone()
-        expected[0, 3:5, 2:5, 2:5] = impulse[3:5, None, None]
-        expected[0, 5:7, 1:6:2, 1:6:2] = impulse[5:7, None, None]
-        expected[0, 7:, 0:7:3, 0:7:3] = impulse[7:, None, None]
+        expected[0, 3:5, 3:6, 3:6] = impulse[3:5, None, None]
+        expected[0, 5:7, 2:7:2, 2:7:2] = impulse[5:7, None, None]
+        expected[0, 7:, ::4, ::4] = impulse[7:, None, None]
         with torch.no_grad():
-            for conv in (dilation1, dilation2, dilation3):
+            for conv in (dilation1, dilation2, dilation4):
                 conv.weight.fill_(1)
             torch.testing.assert_close(spatial(x), expected)
 
@@ -84,7 +87,7 @@ class MuonEncoderTests(unittest.TestCase):
                 mixer = SpatialChannelMixer(channels).spatial
                 width = channels // 4
                 self.assertEqual(mixer.split_sizes, (channels - 3 * width, width, width, width))
-                for dilation, conv in zip((1, 2, 3), mixer.branches[1:], strict=True):
+                for dilation, conv in zip((1, 2, 4), mixer.branches[1:], strict=True):
                     self.assert_depthwise(conv, (3, 3), (1, 1), (dilation, dilation), dilation)
                     self.assertEqual(conv.in_channels, width)
                     self.assertEqual(conv.groups, width)
