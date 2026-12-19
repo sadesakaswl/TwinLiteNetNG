@@ -147,7 +147,7 @@ Validation logs loss, task metrics and examples from the first validation batch 
 
 ### Muon architecture
 
-At 1/4 and 1/8 resolution the encoder splits channels across an identity path and depthwise 3×3, 1×7 and 7×1 filters. RMSNorm and a per-pixel SwiGLU mix channels, with learned LayerScale on the residual branch. Each stage ends with efficient channel attention (ECA). Stochastic depth increases from 0 to 0.1 within multi-block stages and is disabled for single-block stages.
+At 1/4 and 1/8 resolution the encoder splits channels across an identity path and depthwise 3×3 filters at dilations 1, 2 and 3, with matching padding. This is not checkpoint-compatible with the former 1×7 and 7×1 branches. RMSNorm and a per-pixel SwiGLU mix channels, with learned LayerScale on the residual branch. Each stage ends with efficient channel attention (ECA). Stochastic depth increases from 0 to 0.1 within multi-block stages and is disabled for single-block stages.
 
 `SpatialLinear` downsamples with successive depthwise 7×1 and 1×7 filters, each striding along one axis. Encoder fusions use depthwise 3×3 filters. Both paths apply a per-pixel linear projection, channel-wise RMSNorm and SiLU after spatial filtering. CAAM uses linear projections along the channel or node axis, followed by a per-pixel Linear → LayerNorm → SiLU projection instead of a dense 3×3 convolution.
 
