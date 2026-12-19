@@ -331,8 +331,8 @@ class MuonDecoder(nn.Module):
         fine_width = min(channels[0], 8)
         self.directional = directional
         self.coarse = MuonUpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
-        # Give the lane head a vertical bias without adding another spatial pass.
-        self.fine = MuonUpBlock(channels[0], fine_width, (5, 1) if directional else (3, 3))
+        # Give the lane head a vertical bias plus horizontal neighbors in one pass.
+        self.fine = MuonUpBlock(channels[0], fine_width, (5, 3) if directional else (3, 3))
         if directional:
             # Predict four subpixel offsets per class for learned 2x upsampling.
             self.classifier = nn.Linear(fine_width, 2 * 4)

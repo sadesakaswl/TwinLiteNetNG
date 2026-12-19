@@ -8,6 +8,33 @@ from twinlitenetng.model import MuonDecoder, SingleLiteNetPlus, TwinLiteNetPlus
 
 
 class MuonDecoderTests(unittest.TestCase):
+    def test_lane_refinement_kernel_padding_groups_and_horizontal_response(self) -> None:
+        decoder = MuonDecoder((2, 2, 4, 4, 8), directional=True).eval()
+        fine = decoder.fine
+        spatial = fine.spatial
+        self.assertEqual(spatial.kernel_size, (5, 3))
+        self.assertEqual(spatial.padding, (2, 1))
+        self.assertEqual(spatial.groups, 2)
+        self.assertIsNone(spatial.bias)
+        self.assertIsInstance(fine.norm, nn.GroupNorm)
+        self.assertEqual(fine.norm.num_groups, 2)
+        self.assertEqual(fine.norm.num_channels, 2)
+
+        drivable = MuonDecoder((2, 2, 4, 4, 8), directional=False).eval().fine.spatial
+        self.assertEqual(drivable.kernel_size, (3, 3))
+        self.assertEqual(drivable.padding, (1, 1))
+        self.assertEqual(drivable.groups, 2)
+        self.assertIsNone(drivable.bias)
+
+        x = torch.arange(48, dtype=torch.float32).reshape(1, 2, 4, 6)
+        with torch.no_grad():
+            spatial.weight.zero_()
+            spatial.weight[0, 0, 2, 2] = 1.0
+            y = spatial(x)
+        self.assertEqual(y.shape, x.shape)
+        torch.testing.assert_close(y[0, 0, 1:3, 1:5], x[0, 0, 1:3, 2:6])
+        torch.testing.assert_close(y[0, 1], torch.zeros_like(y[0, 1]))
+
     def test_lane_decoder_pixel_shuffle_ordering_and_odd_crop(self) -> None:
         decoder = MuonDecoder((2, 2, 4, 4, 8), directional=True).eval()
         self.assertIsInstance(decoder.pixel_shuffle, nn.PixelShuffle)
