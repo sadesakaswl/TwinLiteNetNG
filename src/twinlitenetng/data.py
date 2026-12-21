@@ -1,21 +1,28 @@
 import math
 import random
-from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
-from torch.utils.data import Dataset
-from torchvision.io import ImageReadMode, decode_image
 from torchvision.transforms.v2 import functional as TF
 
-from .images import PADDING, PHOTO_SUFFIXES, read_photo, resize_image
-from .settings import Hyperparameters, TaskSelection, selected_tasks
+from .images import PADDING, resize_image
+from .settings import Hyperparameters
 
 LABEL_SIZE = (360, 640)
 PAD_ROWS = 12
-LABEL_DIRS = {"DA": "drivable_area_annotations", "LL": "lane_line_annotations"}
+# None means a head has no annotation, not that it has a background-only mask.
+type RawSample = tuple[str, Tensor, tuple[Tensor | None, ...]]
 type Sample = tuple[str, Tensor, tuple[Tensor, ...]]
+
+
+def __getattr__(name: str):
+    # Keep existing imports working without a circular import at startup.
+    if name in {"BDD100K", "RawBDD100K"}:
+        from . import bdd100k
+
+        return getattr(bdd100k, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _cuda_params(image: Tensor, *values: float) -> Tensor:
@@ -184,74 +191,40 @@ def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor,
     return image, masks
 
 
-class RawBDD100K(Dataset[Sample]):
-    """Decode photos and selected masks on CPU at their native sizes."""
-
-    def __init__(self, root: Path, split: str, task: TaskSelection, hyp: Hyperparameters) -> None:
-        directory = root / "images" / split
-        self.paths = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in PHOTO_SUFFIXES)
-        if not self.paths:
-            raise ValueError(f"No photos found in {directory}")
-        self.label_dirs = tuple(root / LABEL_DIRS[head] / split for head in selected_tasks(task))
-        self.hyp = hyp
-        self.training = split == "train"
-
-    def __len__(self) -> int:
-        return len(self.paths)
-
-    def __getitem__(self, index: int) -> Sample:
-        path = self.paths[index]
-        image = read_photo(path)
-        masks = []
-        for directory in self.label_dirs:
-            label_path = directory / path.with_suffix(".png").name
-            if not label_path.is_file():
-                raise FileNotFoundError(f"Missing annotation: {label_path}")
-            mask = decode_image(str(label_path), mode=ImageReadMode.GRAY)
-            if mask.dtype == torch.uint16:
-                mask = (mask.to(torch.int32) >> 8).to(torch.uint8)
-            masks.append(mask)
-        return str(path), image, tuple(masks)
-
-
-def _prepare_sample(
-    image: Tensor, masks: tuple[Tensor, ...], hyp: Hyperparameters, training: bool,
+def prepare_sample(
+    image: Tensor, masks: tuple[Tensor | None, ...], hyp: Hyperparameters, training: bool,
 ) -> tuple[Tensor, tuple[Tensor, ...]]:
+    available = tuple(mask for mask in masks if mask is not None)
     if training:
-        aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in masks])
+        aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in available])
         image, aligned = augment(image, aligned, hyp)
-        masks = aligned.split(1)
-    # BDD100K photos and annotations are 16:9. The original model sees 12
-    # padded rows on each side; the loss and metrics only use the content.
+        available = aligned.split(1)
+    # Resize content to the common canvas. The loss and metrics exclude the padding.
     image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
-    labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in masks]) > 1
-    targets = tuple(torch.stack((~label, label)).float() for label in labels)
+    labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in available]) > 1
+    encoded = iter(torch.stack((~labels, labels), dim=1).float().unbind())
+    # [0, 0] is not a one-hot class: the loss ignores this sample for that head.
+    targets = tuple(image.new_zeros((2, *LABEL_SIZE), dtype=torch.float32) if mask is None else next(encoded)
+                    for mask in masks)
     return image, targets
 
 
-class BDD100K(RawBDD100K):
-    def __getitem__(self, index: int) -> Sample:
-        path, image, masks = super().__getitem__(index)
-        image, targets = _prepare_sample(image, masks, self.hyp, self.training)
-        return path, image, targets
-
-
-def collate_raw(batch: list[Sample]) -> list[Sample]:
+def collate_raw(batch: list[RawSample]) -> list[RawSample]:
     """Keep ragged samples in standard containers for DataLoader pinning."""
     return batch
 
 
 def prepare_cuda_batch(
-    batch: list[Sample], device: torch.device | str, hyp: Hyperparameters, training: bool,
+    batch: list[RawSample], device: torch.device | str, hyp: Hyperparameters, training: bool,
 ) -> tuple[tuple[str, ...], Tensor, tuple[Tensor, ...]]:
     """Transfer raw samples and preprocess on device in the main process."""
     device = torch.device(device)
     paths, images, targets = [], [], []
     with torch.autocast(device.type, enabled=False):
         for path, image, masks in batch:
-            image, heads = _prepare_sample(
+            image, heads = prepare_sample(
                 image.to(device, non_blocking=True),
-                tuple(mask.to(device, non_blocking=True) for mask in masks),
+                tuple(mask.to(device, non_blocking=True) if mask is not None else None for mask in masks),
                 hyp, training,
             )
             paths.append(path)

@@ -46,8 +46,14 @@ class GPUDataTests(unittest.TestCase):
         # Exercise compiled batches, the eager tail and the next epoch's new learning rate.
         for folder in ("images", "drivable_area_annotations", "lane_line_annotations"):
             directory = self.root / folder / "train"
-            for i in range(2, 9):
+            for i in range(2, 8):
                 shutil.copyfile(directory / f"{i % 2}.png", directory / f"{i}.png")
+        culane = self.root.parent / "culane"
+        (culane / "list").mkdir(parents=True)
+        for split in ("train", "val"):
+            shutil.copyfile(self.root / "images" / split / "0.png", culane / f"{split}.png")
+            (culane / f"{split}.lines.txt").write_text("14 8 22 21\n")
+            (culane / "list" / f"{split}.txt").write_text(f"/{split}.png\n")
         output = self.root / "run"
         args = ["train", "--device", "cuda", "--config", "nano",
                 "--batch-size", "2", "--num-workers", "0", "--data-root", str(self.root), "--save-dir", str(output)]
@@ -74,7 +80,7 @@ class GPUDataTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name) / "bdd100k"
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
         self.addCleanup(random.setstate, random.getstate())

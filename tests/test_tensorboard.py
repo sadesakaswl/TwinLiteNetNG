@@ -61,7 +61,7 @@ class TensorBoardTests(unittest.TestCase):
             models = root / "models"
             checkpoint = models / "checkpoint.pth.tar"
             train = [
-                "train", "--data-root", temp, "--device", "cpu", "--num-workers", "0",
+                "train", "--task", "DA", "--data-root", temp, "--device", "cpu", "--num-workers", "0",
                 "--save-dir", str(models), "--log-interval", "2",
             ]
             main([*train, "--batch-size", "2", "--max-epochs", "1"])
@@ -86,12 +86,13 @@ class TensorBoardTests(unittest.TestCase):
         loss = events.Scalars("Validation/Loss")
         self.assertEqual([event.step for event in loss], val_steps)
         self.assertTrue(all(math.isfinite(event.value) and event.value >= 0 for event in loss))
+        self.assertEqual([event.value for event in loss],
+                         [event.value for event in events.Scalars("Validation/BDD100K_Loss")])
+        self.assertNotIn("Validation/CULane_LL_Loss", events.Tags()["scalars"])
 
-        for tag in ("Validation/DA_mIoU", "Validation/LL_IoU", "Validation/LL_Accuracy"):
-            with self.subTest(tag=tag):
-                scalars = events.Scalars(tag)
-                self.assertEqual([event.step for event in scalars], val_steps)
-                self.assertTrue(all(0 <= event.value <= 1 for event in scalars))
+        scores = events.Scalars("Validation/DA_mIoU")
+        self.assertEqual([event.step for event in scores], val_steps)
+        self.assertTrue(all(0 <= event.value <= 1 for event in scores))
 
         tags = events.Tags()["images"]
         self.assertTrue(tags, "no validation images were logged")

@@ -204,7 +204,9 @@ class PortTests(unittest.TestCase):
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, old_threads)
         with tempfile.TemporaryDirectory() as temp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            root = Path(temp)
+            root = Path(temp) / "bdd100k"
+            culane = Path(temp) / "culane"
+            (culane / "list").mkdir(parents=True)
             image = torch.randint(0, 256, (3, 36, 64), dtype=torch.uint8)
             mask = torch.zeros((1, 36, 64), dtype=torch.uint8)
             mask[:, :, :10] = 1
@@ -215,6 +217,9 @@ class PortTests(unittest.TestCase):
                 write_jpeg(image, str(root / "images" / split / "photo.jpg"))
                 write_png(mask, str(root / "drivable_area_annotations" / split / "photo.png"))
                 write_png(mask.flip(-1), str(root / "lane_line_annotations" / split / "photo.png"))
+                write_jpeg(image, str(culane / f"{split}.jpg"))
+                (culane / f"{split}.lines.txt").write_text("14 8 22 35\n")
+                (culane / "list" / f"{split}.txt").write_text(f"/{split}.jpg\n")
             _, photo, (da, ll) = BDD100K(root, "val", "both", Hyperparameters())[0]
             self.assertEqual(photo.shape, (3, 384, 640))
             self.assertTrue(torch.all(photo[:, :12] == 114))
@@ -228,7 +233,7 @@ class PortTests(unittest.TestCase):
                 "prob_perspective = 1", "prob_hsv = 1", "prob_flip = 1", "prob_bilateral = 1",
                 "prob_gaussian = 1", "prob_crop = 1", "width_crop = 48", "height_crop = 27",
             ]))
-            common = ["--data-root", temp, "--device", "cpu", "--num-workers", "0", "--batch-size", "1"]
+            common = ["--data-root", str(root), "--device", "cpu", "--num-workers", "0", "--batch-size", "2"]
             out = root / "models"
             for task in ("both", "LL"):
                 model_dir = out / "nano" / task
