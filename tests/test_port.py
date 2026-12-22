@@ -4,6 +4,7 @@ import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torch import Tensor, nn
@@ -51,6 +52,14 @@ class PortTests(unittest.TestCase):
                     parser.parse_args(["train", "--config", f"muon-{size}"])
                 with self.assertRaises(KeyError):
                     TwinLiteNetPlus(f"muon-{size}")
+
+    def test_dataloader_worker_defaults_and_override(self) -> None:
+        for cpu_count, expected in ((8, 8), (None, 1)):
+            with self.subTest(cpu_count=cpu_count), patch("twinlitenetng.cli.os.process_cpu_count", return_value=cpu_count):
+                parser = build_parser()
+                for argv in (["train"], ["eval", "--weight", "model.pt"], ["val", "--weight", "model.pt"]):
+                    self.assertEqual(parser.parse_args(argv).num_workers, expected)
+                    self.assertEqual(parser.parse_args([*argv, "--num-workers", "0"]).num_workers, 0)
 
     def test_default_muon_forward_and_optimizer_step(self) -> None:
         old_threads = torch.get_num_threads()

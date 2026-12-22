@@ -1,4 +1,5 @@
 import argparse
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -33,10 +34,12 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--config", choices=tuple(MODEL_CONFIGS), default="nano", help="Muon model size (default: nano)")
         command.add_argument("--task", choices=TASKS, default="both", help="DA: drivable area; LL: lane lines (default: both)")
         command.add_argument("--device", default="auto", help="auto (default), cpu, cuda, or cuda:N")
+    default_workers = os.process_cpu_count() or 1
     for command in (training, evaluation):
         command.add_argument("--data-root", type=Path, default=Path("../bdd100k"), help="BDD100K root (default: ../bdd100k)")
         command.add_argument("--batch-size", "--batch_size", type=positive_int, default=16)
-        command.add_argument("--num-workers", "--num_workers", type=nonnegative_int, default=12)
+        command.add_argument("--num-workers", "--num_workers", type=nonnegative_int, default=default_workers,
+                             help="DataLoader worker processes (default: %(default)s, available logical CPUs)")
         command.add_argument("--verbose", action="store_true", help="show per-batch progress")
     for command in (evaluation, inference):
         command.add_argument("--weight", type=Path, required=True, help="model weights or training checkpoint")
