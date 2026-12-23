@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from twinlitenetng.model import MuonDecoder, SingleLiteNetPlus, TwinLiteNetPlus
+from twinlitenetng.model import GroupRMSNorm, MuonDecoder, SingleLiteNetPlus, TwinLiteNetPlus
 
 
 class MuonDecoderTests(unittest.TestCase):
@@ -16,7 +16,7 @@ class MuonDecoderTests(unittest.TestCase):
         self.assertEqual(spatial.padding, (2, 1))
         self.assertEqual(spatial.groups, 2)
         self.assertIsNone(spatial.bias)
-        self.assertIsInstance(fine.norm, nn.GroupNorm)
+        self.assertIsInstance(fine.norm, GroupRMSNorm)
         self.assertEqual(fine.norm.num_groups, 2)
         self.assertEqual(fine.norm.num_channels, 2)
 

@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from twinlitenetng.engine import create_model, load_model
-from twinlitenetng.model import PixelRMSNorm, SingleLiteNetPlus, TwinLiteNetPlus
+from twinlitenetng.model import GroupRMSNorm, PixelRMSNorm, SingleLiteNetPlus, TwinLiteNetPlus
 from twinlitenetng.training import split_parameters
 
 
@@ -29,6 +29,17 @@ class HybridNormTests(unittest.TestCase):
                         load_model("nano", task, path, device, False)
                     self.assertIn(f'Unexpected key(s) in state_dict: "{key}"', str(error.exception))
 
+    def test_group_rms_norm_reduces_channels_and_space_without_centering(self):
+        norm = GroupRMSNorm(2, 4)
+        x = torch.arange(1, 33, dtype=torch.float32).reshape(2, 4, 2, 2)
+        expected = torch.cat([
+            group / (group.square().mean((1, 2, 3), keepdim=True) + norm.eps).sqrt()
+            for group in x.chunk(2, dim=1)
+        ], dim=1)
+        torch.testing.assert_close(norm(x), expected)
+        large = (x * 1000).half()
+        torch.testing.assert_close(norm.half()(large), norm.float()(large.float()).half())
+
     def test_muon_normalization_and_optimizer_assignment(self):
         for size in ("nano", "small", "medium", "large"):
             with self.subTest(size=size):
@@ -39,10 +50,10 @@ class HybridNormTests(unittest.TestCase):
                 adamw = set(split_parameters(model)[1])
                 for decoder in (model.decoder_da, model.decoder_ll):
                     for block in (decoder.fine, decoder.coarse):
-                        self.assertIsInstance(block.norm, nn.GroupNorm)
-                        self.assertLessEqual(block.norm.num_groups, 8)
+                        self.assertIsInstance(block.norm, GroupRMSNorm)
+                        self.assertEqual(block.norm.num_groups, 2)
                 for module in model.modules():
-                    if isinstance(module, (nn.RMSNorm, nn.GroupNorm, nn.LayerNorm)):
+                    if isinstance(module, (nn.RMSNorm, GroupRMSNorm, nn.LayerNorm)):
                         self.assertTrue(set(module.parameters()) <= adamw)
 
     @torch.no_grad()

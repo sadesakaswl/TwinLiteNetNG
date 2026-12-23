@@ -105,12 +105,13 @@ class LinearCAAMProjection(nn.Sequential):
     def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__(
             nn.Linear(in_channels, out_channels, bias=False),
-            nn.LayerNorm(out_channels),
+            PixelRMSNorm(out_channels),
             nn.SiLU(),
         )
 
     def forward(self, x: Tensor) -> Tensor:
-        return super().forward(x.movedim(1, -1)).movedim(-1, 1)
+        x = self[0](x.movedim(1, -1)).movedim(-1, 1)
+        return self[2](self[1](x))
 
 
 class Stem(nn.Module):
@@ -320,6 +321,29 @@ class MuonSkipProjection(nn.Module):
         return self.project_fine(fine, task), self.project_coarse(coarse)
 
 
+class GroupRMSNorm(nn.Module):
+    """Normalize each sample over spatial positions and channels within each group."""
+
+    def __init__(self, num_groups: int, num_channels: int, eps: float = 1e-3) -> None:
+        super().__init__()
+        if num_groups < 1 or num_channels % num_groups:
+            raise ValueError("num_groups must be a positive divisor of num_channels")
+        self.num_groups = num_groups
+        self.num_channels = num_channels
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(num_channels))
+        self.bias = nn.Parameter(torch.zeros(num_channels))
+
+    def forward(self, x: Tensor) -> Tensor:
+        z = x.reshape(x.shape[0], self.num_groups, -1)
+        # Avoid overflow when squaring half-precision activations.
+        if z.dtype in (torch.float16, torch.bfloat16):
+            z = z.float()
+        z = z * torch.rsqrt(z.square().mean(dim=-1, keepdim=True) + self.eps)
+        y = z.reshape_as(x) * self.weight[:, None, None] + self.bias[:, None, None]
+        return y.to(x.dtype)
+
+
 class MuonUpBlock(nn.Module):
     def __init__(
         self, in_channels: int, out_channels: int, kernel: tuple[int, int], *, linear_fusion: bool = False,
@@ -330,8 +354,7 @@ class MuonUpBlock(nn.Module):
             out_channels, out_channels, kernel, padding=(kernel[0] // 2, kernel[1] // 2),
             groups=out_channels, bias=False,
         )
-        groups = next(g for g in range(min(8, out_channels), 0, -1) if out_channels % g == 0)
-        self.norm = nn.GroupNorm(groups, out_channels, eps=1e-03)
+        self.norm = GroupRMSNorm(2 if out_channels % 2 == 0 else 1, out_channels)
         self.linear_fusion = linear_fusion
         if linear_fusion:
             self.gate = nn.Linear(2 * out_channels, out_channels, bias=False)
