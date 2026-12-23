@@ -11,12 +11,10 @@ from torch import Tensor, nn
 from torch.utils.data import ConcatDataset, DataLoader
 from tqdm import tqdm
 
-from .bdd100k import BDD100K, RawBDD100K
-from .culane import CULane, RawCULane
-from .data import PAD_ROWS, collate_raw, prepare_cuda_batch
-from .losses import SegmentationLoss
+from .data import BDD100K, CULane, PAD_ROWS, RawBDD100K, RawCULane, collate_raw, prepare_cuda_batch
 from .model import SingleLiteNetPlus, TwinLiteNetPlus
 from .settings import Hyperparameters, TaskSelection, selected_tasks
+from .training import CompiledMuon, MatrixMuon, SegmentationLoss, TrainingObjective, split_parameters, update_ema
 
 
 if TYPE_CHECKING:
@@ -151,8 +149,6 @@ class ModelEMA:
     @torch.no_grad()
     def update(self) -> None:
         if isinstance(self.updates, Tensor):
-            from .training import update_ema
-
             update_ema(self.averages, self.sources, self.updates)
             return
         self.updates += 1
@@ -251,7 +247,6 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
     val_loaders = data.validation_loaders(hyp, device, cuda_transforms=options.compile)
-    from .training import CompiledMuon, MatrixMuon, TrainingObjective, split_parameters
 
     mixed = isinstance(train_loader.dataset, ConcatDataset)
     if mixed:

@@ -4,9 +4,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from .engine import DataOptions, TrainingOptions, evaluate, load_model, resolve_device, train
-from .inference import infer
-from .model_config import MODEL_CONFIGS
-from .settings import TASKS, Hyperparameters
+from .inference import CompiledInference, infer
+from .settings import MODEL_CONFIGS, TASKS, Hyperparameters
 
 
 def positive_int(value: str) -> int:
@@ -82,8 +81,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             model = load_model(args.config, args.task, args.weight, device, args.half)
             if args.compile:
-                from .deploy import CompiledInference
-
                 model = CompiledInference(model).eval()
             if args.command in {"eval", "val"}:
                 for dataset, loader in data.validation_loaders(Hyperparameters(), device).items():

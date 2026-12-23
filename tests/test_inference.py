@@ -3,7 +3,7 @@ import unittest
 import torch
 
 from twinlitenetng.cli import build_parser
-from twinlitenetng.deploy import CompiledInference
+from twinlitenetng.inference import CompiledInference
 from twinlitenetng.model import SingleLiteNetPlus, TwinLiteNetPlus
 
 

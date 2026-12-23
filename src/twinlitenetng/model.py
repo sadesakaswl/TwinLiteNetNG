@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .model_config import CHANNELS, MODEL_CONFIGS
+from .settings import CHANNELS, MODEL_CONFIGS
 
 
 def patch_split(input: Tensor, bin_size: tuple[int, int]) -> Tensor:

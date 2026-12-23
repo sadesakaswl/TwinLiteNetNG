@@ -8,9 +8,21 @@ from torch import Tensor, nn
 from torchvision.io import write_jpeg, write_png
 from tqdm import tqdm
 
+from .data import PHOTO_SUFFIXES, letterbox, read_photo, resize_image
 from .engine import as_heads, prepare_input
-from .images import PHOTO_SUFFIXES, letterbox, read_photo, resize_image
 from .settings import TaskSelection, selected_tasks
+
+
+class CompiledInference(nn.Module):
+    """Compile only the model forward, after loading weights and converting dtype."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    @torch.compile(mode="max-autotune", fullgraph=True, dynamic=True)
+    def forward(self, x: Tensor) -> Tensor | tuple[Tensor, Tensor]:
+        return self.model(x)
 
 
 def photo_paths(source: str) -> list[Path]:
