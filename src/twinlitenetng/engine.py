@@ -259,7 +259,6 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         print(f"Training images: BDD100K {len(bdd):,} + CULane {len(culane):,} | {len(train_loader):,} steps/epoch")
     criterion = SegmentationLoss(hyp, data.task, ignore_missing_da=mixed and data.task == "both").to(device)
     objective = TrainingObjective(model, criterion)
-    full_objective = torch.compile(objective, mode="default", fullgraph=True, dynamic=False) if options.compile else objective
     full_batch = min(data.batch_size, len(train_loader.dataset))
     matrices, other_params = split_parameters(model)
     muon_params = sum(p.numel() for p in matrices)
@@ -315,6 +314,9 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     # Keep one scalar address across epochs so Dynamo does not specialize on each LR.
     muon_lr = torch.tensor(hyp.lr, device=device) if options.compile else None
 
+    # The first eager backward allocates gradients outside CUDA graph storage.
+    first_step = global_step
+
     for epoch in range(start_epoch, options.epochs):
         progress = epoch / max(1, options.epochs - 1)
         lr = hyp.lr * (1 + math.cos(math.pi * progress)) / 2
@@ -332,9 +334,13 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
                 images = images.to(device, non_blocking=True)
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
                 # Avoid specializing a second graph for the short final batch.
-                compute = full_objective if images.shape[0] == full_batch else objective
+                compiled_batch = options.compile and global_step > first_step and images.shape[0] == full_batch
+                compute = objective.compiled if compiled_batch else objective
                 focal, tversky, loss = compute(images, labels)
                 scaler.scale(loss).backward()
+                if compiled_batch and (monitor is not None or data.verbose):
+                    # Keep logging values alive across the compiled optimizer calls.
+                    focal, tversky, loss = torch.stack((focal, tversky, loss.detach())).unbind()
                 optimizers["muon"].prepare_grads()
                 if monitor is not None and monitor.sample_update:
                     for optimizer in optimizers.values():
@@ -351,9 +357,8 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
                     monitor.after_update(focal, tversky, loss, images.shape[0])
                 if data.verbose:
                     batches.set_postfix(focal=focal.item(), tversky=tversky.item(), loss=loss.item())
-                # Release gradients and batch tensors before the next batch or validation.
                 for optimizer in optimizers.values():
-                    optimizer.zero_grad(set_to_none=True)
+                    optimizer.zero_grad(set_to_none=not options.compile)
                 del images, targets, labels, focal, tversky, loss
 
         if monitor is not None:

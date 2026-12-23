@@ -6,7 +6,7 @@ from torch import Tensor, nn
 from .losses import SegmentationLoss
 
 
-@torch.compile(mode="default", fullgraph=True, dynamic=False)
+@torch.compile(mode="max-autotune", fullgraph=True, dynamic=False)
 def update_ema(averages: tuple[Tensor, ...], sources: tuple[Tensor, ...], updates: Tensor) -> None:
     """Update persistent EMA buffers without specializing on the step number."""
     updates.add_(1)
@@ -66,9 +66,7 @@ class MatrixMuon(torch.optim.Muon):
 
 
 class CompiledMuon(MatrixMuon):
-    """Compile the native update separately from GradScaler's overflow checks."""
-
-    @torch.compile(mode="default", fullgraph=True, dynamic=False)
+    @torch.compile(mode="max-autotune", fullgraph=True, dynamic=False)
     def step(self, closure=None):
         return super().step(closure)
 
@@ -78,6 +76,10 @@ class TrainingObjective(nn.Module):
         super().__init__()
         self.model = model
         self.criterion = criterion
+
+    @torch.compile(mode="max-autotune", fullgraph=True, dynamic=False)
+    def compiled(self, images, targets):
+        return self(images, targets)
 
     def forward(self, images: Tensor, targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor, Tensor]:
         output = self.model(images.float() / 255.0)

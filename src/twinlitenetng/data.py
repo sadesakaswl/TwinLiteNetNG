@@ -41,7 +41,7 @@ def _sample_warp(image: Tensor, masks: Tensor, grid: Tensor) -> tuple[Tensor, Te
 
 
 # Per-sample augmentation kernels accept varying image sizes.
-@torch.compile(mode="default", fullgraph=True, dynamic=True)
+@torch.compile(mode="max-autotune", fullgraph=True, dynamic=True)
 def _warp_cuda(image: Tensor, masks: Tensor, params: Tensor) -> tuple[Tensor, Tensor]:
     h, w = image.shape[-2:]
     xx, xy, yx, yy, tx, ty = params.unbind()
@@ -67,7 +67,9 @@ def random_warp(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Ten
         c, d = sy * cos - sin, sy * sin + cos
         inv_det = 1 / (a * d - b * c)
         params = _cuda_params(image, d * inv_det, b * inv_det, c * inv_det, a * inv_det, tx, ty)
-        return _warp_cuda(image, masks, params)
+        # Keep outputs outside graph storage so the next transform cannot overwrite them.
+        image, masks = _warp_cuda(image, masks, params)
+        return image.clone(), masks.clone()
     y, x = torch.meshgrid(torch.arange(h, device=image.device), torch.arange(w, device=image.device), indexing="ij")
     rotation = torch.tensor([[cos, sin], [-sin, cos]])
     shear = torch.tensor([[1.0, sx], [sy, 1.0]])
@@ -81,11 +83,11 @@ def augment_hsv(image: Tensor, hyp: Hyperparameters) -> Tensor:
     """Multiply hue, saturation and value independently, as in the original augmentation."""
     gains = [1 + random.uniform(-gain, gain) for gain in (hyp.hgain, hyp.sgain, hyp.vgain)]
     if image.is_cuda:
-        return _hsv_cuda(image, _cuda_params(image, *gains))
+        return _hsv_cuda(image, _cuda_params(image, *gains)).clone()
     return _adjust_hsv(image, gains)
 
 
-@torch.compile(mode="default", fullgraph=True, dynamic=True)
+@torch.compile(mode="max-autotune", fullgraph=True, dynamic=True)
 def _hsv_cuda(image: Tensor, gains: Tensor) -> Tensor:
     return _adjust_hsv(image, gains)
 
@@ -110,7 +112,7 @@ def bilateral_blur(image: Tensor, sigma: float) -> Tensor:
     return _bilateral(image, 2 * sigma**2, radius)
 
 
-@torch.compile(mode="default", fullgraph=True, dynamic=True)
+@torch.compile(mode="max-autotune", fullgraph=True, dynamic=True)
 def _bilateral_cuda(image: Tensor, params: Tensor) -> Tensor:
     spatial_variance, active_radius = params.unbind()
     # The sampled sigma is at most 1, so a radius-two stencil covers all draws.
@@ -143,7 +145,7 @@ def _bilateral(
     return (blended / total * 255).round().to(torch.uint8)
 
 
-@torch.compile(mode="default", fullgraph=True, dynamic=True)
+@torch.compile(mode="max-autotune", fullgraph=True, dynamic=True)
 def _gaussian_cuda(image: Tensor, params: Tensor) -> Tensor:
     sigma, active_radius = params.unbind()
     # ceil(3 * sigma) is at most four; reflect padding also needs radius < H, W.
@@ -170,7 +172,8 @@ def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor,
     if random.random() < hyp.prob_bilateral:
         sigma = random.uniform(0.05, 1)
         if image.is_cuda:
-            image = _bilateral_cuda(image, _cuda_params(image, 2 * sigma**2, max(1, math.ceil(2 * sigma))))
+            params = _cuda_params(image, 2 * sigma**2, max(1, math.ceil(2 * sigma)))
+            image = _bilateral_cuda(image, params).clone()
         else:
             image = bilateral_blur(image, sigma)
     if random.random() < hyp.prob_gaussian:
@@ -178,7 +181,7 @@ def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor,
         radius = min(math.ceil(3 * sigma), min(image.shape[-2:]) - 1)
         if radius:
             if image.is_cuda:
-                image = _gaussian_cuda(image, _cuda_params(image, sigma, radius))
+                image = _gaussian_cuda(image, _cuda_params(image, sigma, radius)).clone()
             else:
                 image = TF.gaussian_blur(image, [2 * radius + 1] * 2, [sigma, sigma])
     if random.random() < hyp.prob_crop:
@@ -197,8 +200,13 @@ def prepare_sample(
     available = tuple(mask for mask in masks if mask is not None)
     if training:
         aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in available])
+        # Mixed BDD100K/CULane batches must not alternate between one and
+        # two mask channels in the compiled warp (Dynamo specializes size 1).
+        count = aligned.shape[0]
+        if image.is_cuda and count < len(masks):
+            aligned = F.pad(aligned, (0, 0, 0, 0, 0, len(masks) - count))
         image, aligned = augment(image, aligned, hyp)
-        available = aligned.split(1)
+        available = aligned[:count].split(1)
     # Resize content to the common canvas. The loss and metrics exclude the padding.
     image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
     labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in available]) > 1
