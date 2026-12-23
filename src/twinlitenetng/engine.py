@@ -228,6 +228,7 @@ def evaluate(
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     if options.compile is None:
         options = replace(options, compile=options.device.type == "cuda")
+    torch.backends.cudnn.benchmark = True
     with ExitStack() as stack:
         _train(options, hyp, stack)
 
