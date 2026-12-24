@@ -108,7 +108,6 @@ class TensorBoardTests(unittest.TestCase):
         self.assertTrue(all(math.isfinite(event.value) and event.value >= 0 for event in loss))
         self.assertEqual([event.value for event in loss],
                          [event.value for event in events.Scalars("Validation/BDD100K_Loss")])
-        self.assertNotIn("Validation/CULane_LL_Loss", events.Tags()["scalars"])
 
         scores = events.Scalars("Validation/DA_mIoU")
         self.assertEqual([event.step for event in scores], val_steps)

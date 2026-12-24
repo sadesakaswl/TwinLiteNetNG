@@ -9,14 +9,14 @@ from torch.utils.data import Dataset
 from torchvision.io import ImageReadMode, decode_image
 from torchvision.transforms.v2 import functional as TF
 
+from .road_surface import augment_road_surface, road_surface_enabled
 from .settings import Hyperparameters, TaskSelection, selected_tasks
 
 PHOTO_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 PADDING = 114
 LABEL_SIZE = (360, 640)
 PAD_ROWS = 12
-# None means a head has no annotation, not that it has a background-only mask.
-type RawSample = tuple[str, Tensor, tuple[Tensor | None, ...]]
+type RawSample = tuple[str, Tensor, tuple[Tensor, ...]]
 type Sample = tuple[str, Tensor, tuple[Tensor, ...]]
 
 
@@ -218,25 +218,24 @@ def augment(image: Tensor, masks: Tensor, hyp: Hyperparameters) -> tuple[Tensor,
 
 
 def prepare_sample(
-    image: Tensor, masks: tuple[Tensor | None, ...], hyp: Hyperparameters, training: bool,
+    image: Tensor, masks: tuple[Tensor, ...], hyp: Hyperparameters, training: bool, *, task: TaskSelection,
 ) -> tuple[Tensor, tuple[Tensor, ...]]:
-    available = tuple(mask for mask in masks if mask is not None)
     if training:
-        aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in available])
-        # Mixed BDD100K/CULane batches must not alternate between one and
-        # two mask channels in the compiled warp (Dynamo specializes size 1).
-        count = aligned.shape[0]
-        if image.is_cuda and count < len(masks):
-            aligned = F.pad(aligned, (0, 0, 0, 0, 0, len(masks) - count))
+        aligned = torch.cat([resize_image(mask, image.shape[-2:]) for mask in masks])
         image, aligned = augment(image, aligned, hyp)
-        available = aligned[:count].split(1)
-    # Resize content to the common canvas. The loss and metrics exclude the padding.
-    image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
-    labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in available]) > 1
-    encoded = iter(torch.stack((~labels, labels), dim=1).float().unbind())
-    # [0, 0] is not a one-hot class: the loss ignores this sample for that head.
-    targets = tuple(image.new_zeros((2, *LABEL_SIZE), dtype=torch.float32) if mask is None else next(encoded)
-                    for mask in masks)
+        masks = aligned.split(1)
+    image = resize_image(image, LABEL_SIZE)
+    labels = torch.cat([resize_image(mask, LABEL_SIZE) for mask in masks]) > 1
+    if training:
+        extra = labels[1] if len(labels) > 1 else None
+        drivable, lanes = (extra, labels[0]) if task == "LL" else (labels[0], extra)
+        if drivable is not None:
+            image = augment_road_surface(image, hyp, drivable=drivable, lanes=lanes)
+    # Discard the optional placement-only mask for single-task training.
+    labels = labels[:len(selected_tasks(task))]
+    # The loss and metrics exclude the padding.
+    image = F.pad(image, (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
+    targets = torch.stack((~labels, labels), dim=1).float().unbind()
     return image, targets
 
 
@@ -246,7 +245,7 @@ def collate_raw(batch: list[RawSample]) -> list[RawSample]:
 
 
 def prepare_cuda_batch(
-    batch: list[RawSample], device: torch.device | str, hyp: Hyperparameters, training: bool,
+    batch: list[RawSample], device: torch.device | str, hyp: Hyperparameters, training: bool, *, task: TaskSelection,
 ) -> tuple[tuple[str, ...], Tensor, tuple[Tensor, ...]]:
     """Transfer raw samples and preprocess on device in the main process."""
     device = torch.device(device)
@@ -255,8 +254,8 @@ def prepare_cuda_batch(
         for path, image, masks in batch:
             image, heads = prepare_sample(
                 image.to(device, non_blocking=True),
-                tuple(mask.to(device, non_blocking=True) if mask is not None else None for mask in masks),
-                hyp, training,
+                tuple(mask.to(device, non_blocking=True) for mask in masks),
+                hyp, training, task=task,
             )
             paths.append(path)
             images.append(image)
@@ -267,8 +266,13 @@ def prepare_cuda_batch(
 LABEL_DIRS = {"DA": "drivable_area_annotations", "LL": "lane_line_annotations"}
 
 
+def _read_mask(path: Path) -> Tensor:
+    mask = decode_image(str(path), mode=ImageReadMode.GRAY)
+    return (mask.to(torch.int32) >> 8).to(torch.uint8) if mask.dtype == torch.uint16 else mask
+
+
 class RawBDD100K(Dataset[RawSample]):
-    """Decode photos and selected masks on CPU at their native sizes."""
+    """Decode photos and task masks on CPU, optionally adding a placement-only mask."""
 
     def __init__(self, root: Path, split: str, task: TaskSelection, hyp: Hyperparameters) -> None:
         directory = root / "images" / split
@@ -276,8 +280,14 @@ class RawBDD100K(Dataset[RawSample]):
         if not self.paths:
             raise ValueError(f"No photos found in {directory}")
         self.label_dirs = tuple(root / LABEL_DIRS[head] / split for head in selected_tasks(task))
+        self.task = task
         self.hyp = hyp
         self.training = split == "train"
+        self.placement_dir = None
+        if self.training and task != "both" and road_surface_enabled(hyp):
+            directory = root / LABEL_DIRS["DA" if task == "LL" else "LL"] / split
+            if directory.is_dir():
+                self.placement_dir = directory
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -286,103 +296,21 @@ class RawBDD100K(Dataset[RawSample]):
         path = self.paths[index]
         image = read_photo(path)
         masks = []
+        label_name = path.with_suffix(".png").name
         for directory in self.label_dirs:
-            label_path = directory / path.with_suffix(".png").name
+            label_path = directory / label_name
             if not label_path.is_file():
                 raise FileNotFoundError(f"Missing annotation: {label_path}")
-            mask = decode_image(str(label_path), mode=ImageReadMode.GRAY)
-            if mask.dtype == torch.uint16:
-                mask = (mask.to(torch.int32) >> 8).to(torch.uint8)
-            masks.append(mask)
+            masks.append(_read_mask(label_path))
+        if self.placement_dir is not None:
+            placement_path = self.placement_dir / label_name
+            # Keep the mask count fixed when the auxiliary annotation is missing.
+            masks.append(_read_mask(placement_path) if placement_path.is_file() else torch.zeros_like(masks[0]))
         return str(path), image, tuple(masks)
 
 
 class BDD100K(RawBDD100K):
     def __getitem__(self, index: int) -> Sample:
         path, image, masks = super().__getitem__(index)
-        image, targets = prepare_sample(image, masks, self.hyp, self.training)
-        return path, image, targets
-
-
-LANE_WIDTH = 16  # Native-image pixels, following CULane's w16 segmentation labels.
-
-
-def _lane_mask(path: Path, size: tuple[int, int]) -> Tensor:
-    height, width = size
-    mask = torch.zeros((1, height, width), dtype=torch.uint8)
-    starts, ends = [], []
-    with path.open() as annotation:
-        for number, line in enumerate(annotation, start=1):
-            coords = line.split()
-            if not coords:
-                continue
-            try:
-                points = [round(float(value)) for value in coords]
-                if len(points) < 4 or len(points) % 2:
-                    raise ValueError("a lane needs at least two x/y pairs")
-            except (ValueError, OverflowError) as error:
-                raise ValueError(f"Invalid CULane annotation {path}:{number}: {error}") from error
-            lane = list(zip(points[::2], points[1::2], strict=True))
-            starts.extend(lane[:-1])
-            ends.extend(lane[1:])
-    if not starts:
-        return mask
-
-    # Rasterize each stroke by testing pixels in its clipped bounding box
-    # against the distance to the finite segment. Unioning yields round joins.
-    a = torch.tensor(starts, dtype=torch.float32)
-    b = torch.tensor(ends, dtype=torch.float32)
-    radius = LANE_WIDTH / 2
-    lo = (torch.minimum(a, b) - radius).ceil().long().clamp_min(0)
-    hi = (torch.maximum(a, b) + radius).floor().long().minimum(torch.tensor([width - 1, height - 1]))
-    spans = (hi - lo + 1).clamp_min(0)
-    area = spans.prod(dim=1)
-    segment = torch.repeat_interleave(area)
-    offset = torch.arange(segment.numel()) - (area.cumsum(0) - area)[segment]
-    stride = spans[segment, 0]
-    x, y = lo[segment].T
-    x = x + offset % stride
-    y = y + offset // stride
-    direction = b - a
-    delta = torch.stack((x, y), dim=1) - a[segment]
-    direction_per_pixel = direction[segment]
-    length2 = direction.square().sum(dim=1).clamp_min(1)
-    t = ((delta * direction_per_pixel).sum(dim=1) / length2[segment]).clamp_(0, 1)
-    inside = (delta - t[:, None] * direction_per_pixel).square().sum(dim=1) <= radius**2
-    mask[0, y[inside], x[inside]] = 255
-    return mask
-
-
-class RawCULane(Dataset[RawSample]):
-    """Decode photos and rasterize binary lane masks from matching .lines.txt files."""
-
-    def __init__(self, root: Path, split: str, task: TaskSelection, hyp: Hyperparameters) -> None:
-        if task == "DA":
-            raise ValueError("CULane only supplies lane-line (LL) annotations")
-        listing = root / "list" / f"{split}.txt"
-        try:
-            entries = listing.read_text().splitlines()
-        except FileNotFoundError as error:
-            raise FileNotFoundError(f"CULane {split} split is required for lane-line tasks: {listing}") from error
-        self.paths = [root / line.strip().lstrip("/") for line in entries if line.strip()]
-        if not self.paths:
-            raise ValueError(f"No photos listed in {listing}")
-        self.task = task
-        self.hyp = hyp
-        self.training = split == "train"
-
-    def __len__(self) -> int:
-        return len(self.paths)
-
-    def __getitem__(self, index: int) -> RawSample:
-        path = self.paths[index]
-        image = read_photo(path)
-        lane = _lane_mask(path.with_suffix(".lines.txt"), image.shape[-2:])
-        return str(path), image, (None, lane) if self.task == "both" else (lane,)
-
-
-class CULane(RawCULane):
-    def __getitem__(self, index: int) -> Sample:
-        path, image, masks = super().__getitem__(index)
-        image, targets = prepare_sample(image, masks, self.hyp, self.training)
+        image, targets = prepare_sample(image, masks, self.hyp, self.training, task=self.task)
         return path, image, targets

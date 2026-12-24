@@ -41,6 +41,11 @@ class Hyperparameters:
     prob_bilateral: float = 0.1
     prob_gaussian: float = 0.1
     prob_crop: float = 0.1
+    prob_tire_mark: float = 0.20
+    prob_asphalt_crack: float = 0.20
+    prob_pothole: float = 0.20
+    prob_asphalt_patch: float = 0.20
+    prob_crack_seal: float = 0.20
 
     @classmethod
     def load(cls, path: Path | None) -> Hyperparameters:

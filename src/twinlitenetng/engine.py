@@ -4,14 +4,14 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import time_ns
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
-from torch.utils.data import ConcatDataset, DataLoader
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from .data import BDD100K, CULane, PAD_ROWS, RawBDD100K, RawCULane, collate_raw, prepare_cuda_batch
+from .data import BDD100K, PAD_ROWS, RawBDD100K, collate_raw, prepare_cuda_batch
 from .model import SingleLiteNetPlus, TwinLiteNetPlus
 from .settings import Hyperparameters, TaskSelection, selected_tasks
 from .training import CompiledMuon, MatrixMuon, SegmentationLoss, TrainingObjective, split_parameters, update_ema
@@ -19,10 +19,6 @@ from .training import CompiledMuon, MatrixMuon, SegmentationLoss, TrainingObject
 
 if TYPE_CHECKING:
     from .monitor import TrainingMonitor
-
-
-type ValidationDataset = Literal["BDD100K", "CULane"]
-VALIDATION_LOSS_TAG = {"BDD100K": "Validation/BDD100K_Loss", "CULane": "Validation/CULane_LL_Loss"}
 
 
 def resolve_device(name: str) -> torch.device:
@@ -67,13 +63,14 @@ def prepare_input(image: Tensor, model: nn.Module) -> Tensor:
 class CUDABatches(DataLoader):
     """Workers decode on CPU; only the main process creates CUDA tensors."""
 
-    def __init__(self, dataset, device: torch.device, hyp: Hyperparameters, training: bool, **kwargs) -> None:
+    def __init__(self, dataset: RawBDD100K, device: torch.device, **kwargs) -> None:
         super().__init__(dataset, **kwargs)
-        self.device, self.hyp, self.training = device, hyp, training
+        self.device = device
+        self.hyp, self.training, self.task = dataset.hyp, dataset.training, dataset.task
 
     def __iter__(self):
         for batch in super().__iter__():
-            yield prepare_cuda_batch(batch, self.device, self.hyp, self.training)
+            yield prepare_cuda_batch(batch, self.device, self.hyp, self.training, task=self.task)
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,36 +81,13 @@ class DataOptions:
     task: TaskSelection
     verbose: bool
 
-    @property
-    def culane_root(self) -> Path:
-        return self.root.resolve().parent / "culane"
-
     def loader(self, split: str, hyp: Hyperparameters, device: torch.device, *, cuda_transforms: bool = False) -> DataLoader:
         training = split == "train"
-        bdd = RawBDD100K if cuda_transforms else BDD100K
-        dataset = bdd(self.root, split, self.task, hyp)
-        if training and self.task != "DA":
-            culane = RawCULane if cuda_transforms else CULane
-            dataset = ConcatDataset((dataset, culane(self.culane_root, split, self.task, hyp)))
-        return self._loader(dataset, hyp, device, training=training, cuda_transforms=cuda_transforms)
-
-    def validation_loaders(
-        self, hyp: Hyperparameters, device: torch.device, *, cuda_transforms: bool = False,
-    ) -> dict[ValidationDataset, DataLoader]:
-        loaders: dict[ValidationDataset, DataLoader] = {
-            "BDD100K": self.loader("val", hyp, device, cuda_transforms=cuda_transforms),
-        }
-        if self.task != "DA":
-            culane = RawCULane if cuda_transforms else CULane
-            loaders["CULane"] = self._loader(
-                culane(self.culane_root, "val", "LL", hyp), hyp, device, training=False, cuda_transforms=cuda_transforms,
-            )
-        return loaders
-
-    def _loader(self, dataset, hyp: Hyperparameters, device: torch.device, *, training: bool, cuda_transforms: bool) -> DataLoader:
+        dataset_type = RawBDD100K if cuda_transforms else BDD100K
+        dataset = dataset_type(self.root, split, self.task, hyp)
         if cuda_transforms:
             return CUDABatches(
-                dataset, device, hyp, training,
+                dataset, device,
                 batch_size=self.batch_size, shuffle=training, num_workers=self.workers,
                 pin_memory=True, collate_fn=collate_raw,
             )
@@ -176,30 +150,24 @@ def segmentation_metrics(prediction: Tensor, target: Tensor, balanced: bool) -> 
 @torch.inference_mode()
 def evaluate(
     model: nn.Module, loader: DataLoader, task: TaskSelection, verbose: bool, *,
-    dataset: ValidationDataset = "BDD100K",
     monitor: TrainingMonitor | None = None, criterion: SegmentationLoss | None = None,
-) -> tuple[dict[str, Tensor], int]:
+) -> dict[str, Tensor]:
     model.eval()
     tasks = selected_tasks(task)
-    lane_index = tasks.index("LL") if dataset == "CULane" else None
-    if lane_index is not None:
-        tasks = ("LL",)
     # Keep the original batch-weighted metrics so evaluation remains comparable.
     device = next(model.parameters()).device
     totals = torch.zeros(len(tasks), 3, dtype=torch.float64, device=device)
     loss_total = totals.new_zeros(()) if monitor is not None else None
     seen = 0
-    for _, images, targets in tqdm(loader, disable=not verbose, desc=f"Evaluating {dataset}"):
+    for _, images, targets in tqdm(loader, disable=not verbose, desc="Evaluating BDD100K"):
         predictions = as_heads(model(prepare_input(images, model)))
-        if lane_index is not None:
-            predictions = (predictions[lane_index],)
         count = images.shape[0]
         labels = tuple(target.to(device, non_blocking=True) for target in targets)
         if loss_total is not None:
             assert monitor is not None and criterion is not None
             focal, tversky = criterion(predictions, labels)
             loss_total.add_(focal + tversky, alpha=count)
-            if seen == 0 and dataset == "BDD100K":
+            if seen == 0:
                 monitor.images(images, predictions, labels)
         for i, (head, prediction, target) in enumerate(zip(tasks, predictions, labels, strict=True)):
             predicted = prediction[:, :, PAD_ROWS:-PAD_ROWS].argmax(dim=1)
@@ -210,19 +178,19 @@ def evaluate(
     means = totals / seen
     metrics = {}
     if loss_total is not None:
-        metrics[VALIDATION_LOSS_TAG[dataset]] = loss_total / seen
+        loss = loss_total / seen
+        metrics.update({"Validation/Loss": loss, "Validation/BDD100K_Loss": loss})
         for head, (accuracy, iou, miou) in zip(tasks, means, strict=True):
             if head == "DA":
                 metrics["Validation/DA_mIoU"] = miou
             else:
-                name = "CULane_LL" if dataset == "CULane" else "LL"
-                metrics.update({f"Validation/{name}_Accuracy": accuracy, f"Validation/{name}_IoU": iou})
+                metrics.update({"Validation/LL_Accuracy": accuracy, "Validation/LL_IoU": iou})
     for head, (accuracy, iou, miou) in zip(tasks, means.tolist(), strict=True):
         if head == "DA":
-            print(f"{dataset} Drivable Area: mIoU({miou:.3f})")
+            print(f"BDD100K Drivable Area: mIoU({miou:.3f})")
         else:
-            print(f"{dataset} Lane Line: Acc({accuracy:.3f}) IoU({iou:.3f})")
-    return metrics, seen
+            print(f"BDD100K Lane Line: Acc({accuracy:.3f}) IoU({iou:.3f})")
+    return metrics
 
 
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
@@ -247,13 +215,8 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     model = create_model(options.config, data.task, device)
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
-    val_loaders = data.validation_loaders(hyp, device, cuda_transforms=options.compile)
-
-    mixed = isinstance(train_loader.dataset, ConcatDataset)
-    if mixed:
-        bdd, culane = train_loader.dataset.datasets
-        print(f"Training images: BDD100K {len(bdd):,} + CULane {len(culane):,} | {len(train_loader):,} steps/epoch")
-    criterion = SegmentationLoss(hyp, data.task, ignore_missing_da=mixed and data.task == "both").to(device)
+    val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
+    criterion = SegmentationLoss(hyp, data.task).to(device)
     objective = TrainingObjective(model, criterion)
     full_batch = min(data.batch_size, len(train_loader.dataset))
     matrices, other_params = split_parameters(model)
@@ -304,7 +267,6 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         monitor = TrainingMonitor(log_dir, options.log_interval, device, data.task, step=global_step)
         stack.callback(monitor.close)
         print(f"TensorBoard: {log_dir}")
-    culane_criterion = SegmentationLoss(hyp, "LL").to(device) if monitor is not None and "CULane" in val_loaders else None
     options.save_dir.mkdir(parents=True, exist_ok=True)
 
     # Keep one scalar address across epochs so Dynamo does not specialize on each LR.
@@ -360,19 +322,8 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         if monitor is not None:
             monitor.end_epoch()
         export_model = ema.model if ema is not None else model
-        validation = {}
-        weighted_losses, sample_count = [], 0
-        for dataset, loader in val_loaders.items():
-            val_criterion = culane_criterion if dataset == "CULane" else criterion
-            metrics, seen = evaluate(
-                export_model, loader, data.task, data.verbose, dataset=dataset, monitor=monitor, criterion=val_criterion,
-            )
-            if monitor is not None:
-                validation.update(metrics)
-                weighted_losses.append(metrics[VALIDATION_LOSS_TAG[dataset]] * seen)
-                sample_count += seen
+        validation = evaluate(export_model, val_loader, data.task, data.verbose, monitor=monitor, criterion=criterion)
         if monitor is not None:
-            validation["Validation/Loss"] = torch.stack(weighted_losses).sum() / sample_count
             monitor.validation(validation)
         torch.save(export_model.state_dict(), options.save_dir / f"model_{epoch}.pth")
         torch.save({
