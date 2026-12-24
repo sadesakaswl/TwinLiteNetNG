@@ -10,7 +10,9 @@ import torch
 from torchvision.io import write_png
 
 from twinlitenetng.data import BDD100K, LABEL_SIZE, PADDING, PAD_ROWS, RawBDD100K, prepare_cuda_batch, prepare_sample
-from twinlitenetng.road_surface import _crack, _near_lane_shift, _patch, _road_opacity, _sample_bare_crack, _sample_seal
+from twinlitenetng.road_surface import (
+    _crack, _light_mark_contrast, _near_lane_shift, _patch, _road_luminance, _road_opacity, _sample_bare_crack, _sample_seal,
+)
 from twinlitenetng.settings import Hyperparameters
 
 ROAD_EFFECTS = ("prob_tire_mark", "prob_asphalt_crack", "prob_pothole", "prob_asphalt_patch", "prob_crack_seal")
@@ -90,7 +92,25 @@ class RoadSurfaceTests(unittest.TestCase):
                 hyp = replace(PLAIN, **{effect: 1.0})
                 with patch("twinlitenetng.road_surface.random.random", return_value=0):
                     photo, _ = prepare_sample(self.image, (self.da,), hyp, True, task="DA")
-                self.assertGreaterEqual(photo[:, PAD_ROWS:-PAD_ROWS].max().item() - 128, 25)
+                self.assertGreaterEqual(photo[:, PAD_ROWS:-PAD_ROWS].max().item() - 128, 20)
+
+    def test_light_wear_follows_unedited_road_lighting(self) -> None:
+        rgb = torch.full((3, 16, 32), 64, dtype=torch.uint8)
+        rgb[:, :, 13:15] = 255  # Excluded lane paint must not brighten the local estimate.
+        rgb[:, :, 16:] = 160
+        opacity = torch.ones((16, 32))
+        opacity[:, 13:16] = 0
+        local = _road_luminance(rgb, opacity, 4, 12, 8, 24)
+        torch.testing.assert_close(local[:, :4], torch.full((8, 4), 64.0))
+        torch.testing.assert_close(local[:, -4:], torch.full((8, 4), 160.0))
+        torch.testing.assert_close(local, _road_luminance(rgb, opacity, 0, 16, 0, 32)[4:12, 8:24])
+
+        contrast = torch.full_like(local, 48)
+        tile = rgb[:, 4:12, 8:24].float()
+        light = _light_mark_contrast(contrast, tile, local)
+        self.assertLess(light[:, 0].max(), light[:, -1].min())
+        self.assertFalse(light[:, 5:7].any())  # No positive lift in saturated channels.
+        torch.testing.assert_close(_light_mark_contrast(-contrast, tile, local), -contrast)
 
     def test_seal_width_varies_smoothly_at_joins_and_tapers_at_ends(self) -> None:
         saw_fork = False

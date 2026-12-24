@@ -199,6 +199,26 @@ def _road_opacity(drivable: Tensor, lanes: Tensor | None) -> Tensor:
     return F.avg_pool2d(road, 7, stride=1, padding=3)[0, 0] * drivable
 
 
+def _road_luminance(image: Tensor, opacity: Tensor, y0: int, y1: int, x0: int, x1: int) -> Tensor:
+    """Estimate local lighting from unedited road pixels, not paint or earlier effects."""
+    radius = 4
+    top, left = max(0, y0 - radius), max(0, x0 - radius)
+    area = (slice(top, y1 + radius), slice(left, x1 + radius))
+    weights = opacity[area]
+    luminance = image[:, area[0], area[1]].float().mean(dim=0)
+    values = torch.stack((weights * luminance, weights))
+    weighted, support = F.avg_pool2d(values, 2 * radius + 1, stride=1, padding=radius).unbind()
+    mean = torch.where(support > 0, weighted / support.clamp_min(1e-6), luminance)
+    return mean[y0 - top:y1 - top, x0 - left:x1 - left]
+
+
+def _light_mark_contrast(delta: Tensor, rgb: Tensor, local: Tensor) -> Tensor:
+    """Light wear follows local illumination instead of adding a fixed brightness lift."""
+    illumination = (local / 145).clamp(0.35, 1.0)
+    headroom = ((255 - rgb.amax(dim=0)) / 64).clamp(0, 1)
+    return delta.clamp_max(0) + delta.clamp_min(0) * torch.minimum(illumination, headroom)
+
+
 def _near_lane_shift(
     lanes: Tensor, opacity: Tensor, xc: float, yc: float, sx: float, sy: float,
 ) -> tuple[Tensor, float]:
@@ -275,5 +295,8 @@ def augment_road_surface(
         if line_effect:
             # Limit darkening on already-dark surfaces to avoid solid black strokes.
             delta = torch.maximum(delta, -0.6 * rgb.mean(dim=0))
+        if effect in {"tire", "seal"}:
+            local = _road_luminance(image, opacity, y0, y1, x0, x1)
+            delta = _light_mark_contrast(delta, rgb, local)
         tile.copy_((rgb + delta * opacity[y0:y1, x0:x1]).round().clamp_(0, 255).to(image.dtype))
     return result
