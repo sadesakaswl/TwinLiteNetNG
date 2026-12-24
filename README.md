@@ -128,7 +128,7 @@ Training-only road-surface augmentation adds tire marks, bare asphalt cracks, sh
 | Asphalt patches | `prob_asphalt_patch` | Flat repair areas with a different tone and texture from the surrounding asphalt. |
 | Bituminous crack seals | `prob_crack_seal` | Wider ribbons with tapered ends and variable width; fresh seals are darker and smoother, weathered ones lighter and grainier. |
 
-Each effect has an independent **20%** chance of being attempted per eligible training image. This gives a `1 − 0.8⁵ ≈ 67%` chance of at least one attempt, not a guarantee of visible changes: the placement masks can partially or fully suppress an effect.
+Each effect has an independent **30%** chance of being attempted per eligible training image. This gives a `1 − 0.7⁵ ≈ 83%` chance of at least one road-surface effect being attempted, not a guarantee of visible changes: the placement masks can partially or fully suppress an effect.
 
 `prob_road_surface_guidance` (default **60% per attempt**) mixes targeted shapes with the original 360° random poses. Guided tire marks and seals run longer roughly along the road perspective and stay near, but off, lane paint; guided cracks remain thin and have more angle variation. Guided potholes are wider on the drivable interior, while guided patches can follow a nearby drivable-area boundary. Line effects can shift toward a suitable background spot near a lane, but they leave roughly 10 pixels clear around annotated paint on the `360×640` canvas. Darkening is capped on already-dark asphalt. Light tire marks and weathered seals adapt their contrast to local illumination estimated from the original road, excluding lane paint and off-road pixels. Use `--hyp` to override these settings alongside the other augmentations in the [hyperparameter example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml); `0` disables an effect and `1` always attempts it.
 
@@ -136,9 +136,9 @@ Three additional training-only effects reduce road and lane visibility. They run
 
 | Effect | Probability | Strength | Placement |
 | --- | ---: | ---: | --- |
-| Cast shadows (`prob_road_shadow`) | 15% | `road_shadow_strength = 0.75` | Soft-edged shadows can cross both lane paint and the road boundary. |
-| Wet asphalt (`prob_wet_road`) | 12% | `wet_road_strength = 0.75` | Darkens the drivable area and adds soft, blurred reflections from the same scene. Skipped without a DA mask. |
-| Partial lane fading (`prob_faded_lane`) | 15% | `faded_lane_strength = 0.75` | Blends short sections of annotated paint toward nearby asphalt while preserving residual contrast and intact sections. Skipped without an LL mask. |
+| Cast shadows (`prob_road_shadow`) | 30% | `road_shadow_strength = 0.75` | Soft-edged shadows can cross both lane paint and the road boundary. |
+| Wet asphalt (`prob_wet_road`) | 30% | `wet_road_strength = 0.75` | Darkens the drivable area and adds soft, blurred reflections from the same scene. Skipped without a DA mask. |
+| Partial lane fading (`prob_faded_lane`) | 30% | `faded_lane_strength = 0.75` | Blends short sections of annotated paint toward nearby asphalt while preserving residual contrast and intact sections. Skipped without an LL mask. |
 
 Use the existing `--hyp` settings to adjust probabilities and strengths independently, from `0` to `1`. A missing placement-only mask does not change the required training targets.
 
