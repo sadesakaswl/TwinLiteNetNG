@@ -46,6 +46,13 @@ class Hyperparameters:
     prob_pothole: float = 0.20
     prob_asphalt_patch: float = 0.20
     prob_crack_seal: float = 0.20
+    prob_road_surface_guidance: float = 0.60
+    prob_road_shadow: float = 0.15
+    prob_wet_road: float = 0.12
+    prob_faded_lane: float = 0.15
+    road_shadow_strength: float = 0.75
+    wet_road_strength: float = 0.75
+    faded_lane_strength: float = 0.75
 
     @classmethod
     def load(cls, path: Path | None) -> Hyperparameters:
@@ -59,7 +66,7 @@ class Hyperparameters:
                     raise ValueError(f"{key} must be a positive integer")
             elif type(value) not in {int, float}:
                 raise ValueError(f"{key} must be numeric")
-            if key.startswith("prob_") and not 0 <= value <= 1:
+            if (key.startswith("prob_") or key.endswith("_strength")) and not 0 <= value <= 1:
                 raise ValueError(f"{key} must be between 0 and 1")
         unknown = values.keys() - cls.__dataclass_fields__.keys()
         if unknown:

@@ -10,6 +10,7 @@ from torchvision.io import ImageReadMode, decode_image
 from torchvision.transforms.v2 import functional as TF
 
 from .road_surface import augment_road_surface, road_surface_enabled
+from .road_visibility import augment_road_visibility
 from .settings import Hyperparameters, TaskSelection, selected_tasks
 
 PHOTO_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
@@ -231,6 +232,7 @@ def prepare_sample(
         drivable, lanes = (extra, labels[0]) if task == "LL" else (labels[0], extra)
         if drivable is not None:
             image = augment_road_surface(image, hyp, drivable=drivable, lanes=lanes)
+        image = augment_road_visibility(image, hyp, drivable=drivable, lanes=lanes)
     # Discard the optional placement-only mask for single-task training.
     labels = labels[:len(selected_tasks(task))]
     # The loss and metrics exclude the padding.
@@ -284,7 +286,8 @@ class RawBDD100K(Dataset[RawSample]):
         self.hyp = hyp
         self.training = split == "train"
         self.placement_dir = None
-        if self.training and task != "both" and road_surface_enabled(hyp):
+        visibility_needs_aux = hyp.prob_wet_road > 0 if task == "LL" else hyp.prob_faded_lane > 0
+        if self.training and task != "both" and (visibility_needs_aux or road_surface_enabled(hyp)):
             directory = root / LABEL_DIRS["DA" if task == "LL" else "LL"] / split
             if directory.is_dir():
                 self.placement_dir = directory

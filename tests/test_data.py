@@ -84,6 +84,7 @@ class GPUDataTests(unittest.TestCase):
             shear=8, width_crop=23, height_crop=14, prob_perspective=1, prob_hsv=1,
             prob_flip=1, prob_bilateral=1, prob_gaussian=1, prob_crop=1,
             prob_tire_mark=0, prob_asphalt_crack=0, prob_pothole=0, prob_asphalt_patch=0, prob_crack_seal=0,
+            prob_road_shadow=0, prob_wet_road=0, prob_faded_lane=0,
         )
         self.samples = []
         generator = torch.Generator().manual_seed(7)

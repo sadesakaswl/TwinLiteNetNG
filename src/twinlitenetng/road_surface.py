@@ -220,7 +220,7 @@ def _light_mark_contrast(delta: Tensor, rgb: Tensor, local: Tensor) -> Tensor:
 
 
 def _near_lane_shift(
-    lanes: Tensor, opacity: Tensor, xc: float, yc: float, sx: float, sy: float,
+    lanes: Tensor, opacity: Tensor, xc: float, yc: float, sx: float, sy: float, *, guided: bool = False,
 ) -> tuple[Tensor, float]:
     """Pick a nearby interior road column away from paint, without reading CUDA scalars."""
     height, width = lanes.shape
@@ -229,8 +229,9 @@ def _near_lane_shift(
     lane = lanes[max(0, row - band):min(height, row + band + 1)].any(dim=0)
     columns = torch.arange(width, device=lanes.device)
     distance = (columns + 0.5 - xc).abs()
-    limit = 56 * sx
-    gap = max(17, round(random.uniform(23, 42) * sx))
+    limit = (80 if guided else 56) * sx
+    gap_range = (29, 48) if guided else (23, 42)
+    gap = max(21 if guided else 17, round(random.uniform(*gap_range) * sx))
     left, right = columns + gap, columns - gap
     near_left = (left < width) & lane[left.clamp_max(width - 1)]
     near_right = (right >= 0) & lane[right.clamp_min(0)]
@@ -239,6 +240,27 @@ def _near_lane_shift(
     # Use a fixed-size reduction and keep the result on device. No lane means no shift.
     offset = torch.where(eligible.any(), score.argmin() + 0.5 - xc, 0.0)
     return offset, limit
+
+
+def _area_shift(
+    drivable: Tensor, opacity: Tensor, xc: float, yc: float, sx: float, *, edge_gap: float | None,
+) -> tuple[Tensor, float]:
+    """Choose an eligible road center; prefer an interior edge for repair patches."""
+    row = min(drivable.shape[0] - 1, int(yc))
+    road = drivable[row]
+    columns = torch.arange(road.numel(), device=road.device)
+    shift = columns + 0.5 - xc
+    limit = 80 * sx
+    eligible = (opacity[row] > 0.95) & (shift.abs() <= limit)
+    score = shift.abs()
+    if edge_gap is not None:
+        gap = max(10, round(edge_gap * sx))
+        left, right = columns - gap, columns + gap
+        near_left = ~road[left.clamp_min(0)] & (left >= 0)
+        near_right = ~road[right.clamp_max(road.numel() - 1)] & (right < road.numel())
+        score = score + (~(near_left | near_right)) * (limit + 1)
+    nearest = score.masked_fill(~eligible, math.inf).argmin()
+    return torch.where(eligible.any(), nearest + 0.5 - xc, 0.0), limit
 
 
 def augment_road_surface(
@@ -262,9 +284,35 @@ def augment_road_surface(
         sx, sy = width * scale / 640, height * scale / 360
         xc, yc = cx * width, cy * height
         angle = random.uniform(0, math.tau)
-        cos, sin = math.cos(angle), math.sin(angle)
         line_effect = effect in {"tire", "crack", "seal"}
-        offset, extra_x = _near_lane_shift(lanes, opacity, xc, yc, sx, sy) if line_effect and lanes is not None else (0.0, 0.0)
+        # A separate stream keeps geometry guidance from changing the sampled material/shape.
+        guide_rng = random.Random(angle) if hyp.prob_road_surface_guidance > 0 else None
+        guided = guide_rng is not None and guide_rng.random() < hyp.prob_road_surface_guidance
+        offset, extra_x = 0.0, 0.0
+        if line_effect and lanes is not None:
+            offset, extra_x = _near_lane_shift(lanes, opacity, xc, yc, sx, sy, guided=guided)
+        stretch_x = stretch_y = 1.0
+        if guided and guide_rng is not None:
+            if line_effect:
+                # Lengthen line-like distractors without turning bare cracks into filled bands.
+                stretch_y = guide_rng.uniform(1.20, 1.48) if effect != "crack" else guide_rng.uniform(1.12, 1.30)
+                stretch_x = guide_rng.uniform(0.85, 1.05) if effect != "crack" else 1.0
+            else:
+                gap = guide_rng.uniform(16, 29) if effect == "patch" else None
+                offset, extra_x = _area_shift(drivable, opacity, xc, yc, sx, edge_gap=gap)
+                if effect == "pothole":
+                    stretch_x, stretch_y = guide_rng.uniform(1.35, 1.65), guide_rng.uniform(1.10, 1.30)
+                else:
+                    stretch_x, stretch_y = guide_rng.uniform(1.15, 1.40), guide_rng.uniform(1.05, 1.24)
+            # Aim the long axis toward a nominal vanishing point. This is a
+            # perspective proxy, not a lane-heading estimate; keep random poses too.
+            lateral = (xc + offset - width / 2) * 640 / width
+            depth = max(1.0, (cy - 0.42) * 360)
+            heading = torch.atan(lateral.clamp(-depth, depth) / depth) if isinstance(lateral, Tensor) else math.atan(
+                min(depth, max(-depth, lateral)) / depth)
+            spread = 0.28 if effect == "crack" else 0.15
+            jitter = guide_rng.uniform(-spread, spread)
+            angle = jitter - heading + (math.pi / 2 if effect == "patch" else 0)
         segments = None
         if effect in {"crack", "seal"}:
             segments = _sample_seal() if effect == "seal" else _sample_bare_crack()
@@ -273,13 +321,22 @@ def augment_road_surface(
             half_h = max(max(abs(ay), abs(by)) + max(ra, rb) for _, ay, _, by, ra, rb in segments) + 2
         # Bound the rotated local tile, then inverse-rotate image coordinates
         # so each effect is rasterized directly in the final orientation.
-        bound_x = (abs(cos) * half_w + abs(sin) * half_h) * sx + extra_x
-        bound_y = (abs(sin) * half_w + abs(cos) * half_h) * sy
+        extent_x, extent_y = half_w * stretch_x, half_h * stretch_y
+        if isinstance(angle, Tensor):
+            # The angle stays on-device; a rotation-independent bound avoids a sync.
+            cos, sin = angle.cos(), angle.sin()
+            bound_x = bound_y = math.hypot(extent_x, extent_y)
+        else:
+            cos, sin = math.cos(angle), math.sin(angle)
+            bound_x = abs(cos) * extent_x + abs(sin) * extent_y
+            bound_y = abs(sin) * extent_x + abs(cos) * extent_y
+        bound_x = bound_x * sx + extra_x
+        bound_y = bound_y * sy
         x0, x1 = max(0, math.floor(xc - bound_x)), min(width, math.ceil(xc + bound_x))
         y0, y1 = max(0, math.floor(yc - bound_y)), min(height, math.ceil(yc + bound_y))
         dx = (torch.arange(x0, x1, dtype=torch.float32, device=image.device)[None, :] + 0.5 - xc - offset) / sx
         dy = (torch.arange(y0, y1, dtype=torch.float32, device=image.device)[:, None] + 0.5 - yc) / sy
-        x, y = dx * cos + dy * sin, dy * cos - dx * sin
+        x, y = (dx * cos + dy * sin) / stretch_x, (dy * cos - dx * sin) / stretch_y
         if effect == "tire":
             delta = _tire_mark(x, y)
         elif segments is not None:

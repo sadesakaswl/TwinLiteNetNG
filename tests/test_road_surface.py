@@ -11,13 +11,17 @@ from torchvision.io import write_png
 
 from twinlitenetng.data import BDD100K, LABEL_SIZE, PADDING, PAD_ROWS, RawBDD100K, prepare_cuda_batch, prepare_sample
 from twinlitenetng.road_surface import (
-    _crack, _light_mark_contrast, _near_lane_shift, _patch, _road_luminance, _road_opacity, _sample_bare_crack, _sample_seal,
+    _area_shift, _crack, _light_mark_contrast, _near_lane_shift, _patch, _road_luminance, _road_opacity,
+    _sample_bare_crack, _sample_seal,
 )
+from twinlitenetng.road_visibility import augment_road_visibility
 from twinlitenetng.settings import Hyperparameters
 
 ROAD_EFFECTS = ("prob_tire_mark", "prob_asphalt_crack", "prob_pothole", "prob_asphalt_patch", "prob_crack_seal")
 PLAIN = Hyperparameters(prob_perspective=0, prob_hsv=0, prob_flip=0, prob_bilateral=0,
-                        prob_gaussian=0, prob_crop=0, **dict.fromkeys(ROAD_EFFECTS, 0.0))
+                        prob_gaussian=0, prob_crop=0, prob_road_shadow=0, prob_wet_road=0, prob_faded_lane=0,
+                        prob_road_surface_guidance=0,
+                        **dict.fromkeys(ROAD_EFFECTS, 0.0))
 ALL = replace(PLAIN, **dict.fromkeys(ROAD_EFFECTS, 1.0))
 
 
@@ -206,10 +210,97 @@ class RoadSurfaceTests(unittest.TestCase):
                 for got, ref in zip(labels, targets, strict=True):
                     torch.testing.assert_close(got, ref)
 
+    def test_guided_patches_prefer_an_inner_road_edge(self) -> None:
+        road = torch.zeros((50, 180), dtype=torch.bool)
+        road[:, 30:150] = True
+        opacity = _road_opacity(road, None)
+        xc = 90.5
+        patch_shift, limit = _area_shift(road, opacity, xc, 25, 1, edge_gap=20)
+        center_shift, _ = _area_shift(road, opacity, xc, 25, 1, edge_gap=None)
+        self.assertEqual(center_shift.item(), 0)
+        self.assertGreater(abs(patch_shift.item()), 25)
+        self.assertLessEqual(abs(patch_shift.item()), limit)
+        self.assertTrue(road[25, int(xc + patch_shift.item())])
+
+    def test_guided_geometry_respects_road_and_paint_masks(self) -> None:
+        self.da[:, :, :192] = 0
+        masks = self.da, self.ll
+        for effect in ROAD_EFFECTS:
+            with self.subTest(effect=effect):
+                hyp = replace(PLAIN, **{effect: 1.0}, prob_road_surface_guidance=1)
+                random.seed(61)
+                img, labels = prepare_sample(self.image, masks, hyp, True, task="both")
+                guided_state = random.getstate()
+                random.seed(61)
+                original_pose, _ = prepare_sample(self.image, masks, replace(hyp, prob_road_surface_guidance=0),
+                                                  True, task="both")
+                self.assertEqual(random.getstate(), guided_state)
+                self.assertFalse(torch.equal(img, original_pose))
+                changed = (img[:, PAD_ROWS:-PAD_ROWS] != self.image).any(0)
+                self.assertTrue(changed.any())
+                self.assertFalse((changed & ~self.da[0].bool()).any())
+                self.assertFalse(changed[:, 310:334].any())
+                for target, ref in zip(labels, masks, strict=True):
+                    torch.testing.assert_close(target[1].bool(), ref[0].bool(), atol=0, rtol=0)
+
+    def test_visibility_effects_change_only_rgb_and_respect_their_regions(self) -> None:
+        image = self.image.clone()
+        image[:, self.ll[0].bool()] = 224
+        self.da[:, :, :192] = 0
+        masks = self.da, self.ll
+        original, targets = prepare_sample(image, masks, PLAIN, True, task="both")
+        for effect in ("prob_road_shadow", "prob_wet_road", "prob_faded_lane"):
+            with self.subTest(effect=effect):
+                random.seed(17)
+                actual, labels = prepare_sample(image, masks, replace(PLAIN, **{effect: 1.0}), True, task="both")
+                before, after = original[:, PAD_ROWS:-PAD_ROWS], actual[:, PAD_ROWS:-PAD_ROWS]
+                changed = (after != before).any(0)
+                paint = self.ll[0].bool()
+                self.assertTrue((changed & paint).any())
+                if effect == "prob_wet_road":
+                    self.assertFalse((changed & ~self.da[0].bool()).any())
+                elif effect == "prob_faded_lane":
+                    self.assertFalse((changed & ~paint).any())
+                    self.assertTrue((after[:, paint] > 128).all())  # Leave residual paint.
+                    self.assertTrue((paint & ~changed).any())  # Leave intact stretches.
+                else:
+                    self.assertTrue((changed & ~self.da[0].bool()).any())
+                for got, ref in zip(labels, targets, strict=True):
+                    torch.testing.assert_close(got, ref)
+                self.assertTrue((actual[:, :PAD_ROWS] == PADDING).all())
+                self.assertTrue((actual[:, -PAD_ROWS:] == PADDING).all())
+
+    def test_visibility_effects_without_required_masks_are_noops(self) -> None:
+        hyp = replace(PLAIN, prob_wet_road=1, prob_faded_lane=1)
+        self.assertIs(augment_road_visibility(self.image, hyp, drivable=None, lanes=None), self.image)
+        empty = torch.zeros_like(self.da[0], dtype=torch.bool)
+        actual = augment_road_visibility(self.image, hyp, drivable=empty, lanes=empty)
+        torch.testing.assert_close(actual, self.image, atol=0, rtol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_visibility_effects_match_cuda_without_host_sync(self) -> None:
+        image = self.image.clone()
+        image[:, self.ll[0].bool()] = 224
+        batch = [("sample", image.pin_memory(), (self.da.pin_memory(), self.ll.pin_memory()))]
+        hyp = replace(PLAIN, prob_road_shadow=1, prob_wet_road=1, prob_faded_lane=1)
+        random.seed(17)
+        _, expected, labels = prepare_cuda_batch(batch, "cpu", hyp, True, task="both")
+        mode = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            random.seed(17)
+            _, actual, targets = prepare_cuda_batch(batch, "cuda", hyp, True, task="both")
+        finally:
+            torch.cuda.set_sync_debug_mode(mode)
+        torch.testing.assert_close(actual.cpu(), expected, atol=1, rtol=0)
+        for got, ref in zip(targets, labels, strict=True):
+            torch.testing.assert_close(got.cpu(), ref, atol=0, rtol=0)
+
     def test_validation_ignores_enabled_effects(self) -> None:
         masks = self.da, self.ll
         before = random.getstate()
-        image, targets = prepare_sample(self.image, masks, ALL, False, task="both")
+        hyp = replace(ALL, prob_road_shadow=1, prob_wet_road=1, prob_faded_lane=1)
+        image, targets = prepare_sample(self.image, masks, hyp, False, task="both")
         self.assertEqual(random.getstate(), before)
         baseline, expected = prepare_sample(self.image, masks, PLAIN, False, task="both")
         torch.testing.assert_close(image, baseline)
@@ -262,16 +353,17 @@ class RoadSurfaceTests(unittest.TestCase):
     def test_surface_effects_on_cuda_without_host_sync(self) -> None:
         device = torch.device("cuda")
         cases = (("both", (self.da, self.ll)), ("LL", (self.ll, self.da)), ("LL", (self.ll, torch.zeros_like(self.da))))
+        hyp = replace(ALL, prob_road_surface_guidance=1)
         for task, masks in cases:
             with self.subTest(task=task):
                 batch = [("sample", self.image.pin_memory(), tuple(mask.pin_memory() for mask in masks))]
                 random.seed(17)
-                _, expected, labels = prepare_cuda_batch(batch, "cpu", ALL, True, task=task)
+                _, expected, labels = prepare_cuda_batch(batch, "cpu", hyp, True, task=task)
                 sync_mode = torch.cuda.get_sync_debug_mode()
                 try:
                     torch.cuda.set_sync_debug_mode("error")
                     random.seed(17)
-                    _, image, targets = prepare_cuda_batch(batch, device, ALL, True, task=task)
+                    _, image, targets = prepare_cuda_batch(batch, device, hyp, True, task=task)
                 finally:
                     torch.cuda.set_sync_debug_mode(sync_mode)
                 torch.testing.assert_close(image.cpu(), expected, atol=1, rtol=0)
