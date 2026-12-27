@@ -34,7 +34,7 @@ def create_model(config: str, task: TaskSelection, device: torch.device) -> nn.M
     if task == "both":
         model = TwinLiteNetPlus(config)
     else:
-        model = SingleLiteNetPlus(config, directional=task == "LL")
+        model = SingleLiteNetPlus(config)
     return model.to(device)
 
 

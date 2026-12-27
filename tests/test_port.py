@@ -80,13 +80,13 @@ class PortTests(unittest.TestCase):
                     self.assertTrue(torch.isfinite(logits).all())
 
                 tracked_weights = {
-                    f"encoder.{name}": p for name, p in model.encoder.named_parameters() if p.ndim == 2
+                    f"encoder.{name}": p for name, p in model.encoder.named_parameters() if p.ndim == 4
                 }
                 self.assertGreaterEqual(len(tracked_weights), 4)
                 decoder_names = ("decoder",) if head_count == 1 else ("decoder_da", "decoder_ll")
                 for decoder in decoder_names:
-                    for name in ("classifier.weight", "coarse.mix.weight", "fine.mix.weight",
-                                 "coarse.spatial.weight", "fine.spatial.weight", "fine.gate_scale"):
+                    for name in ("classifier.weight", "coarse.up.0.weight", "fine.up.0.weight",
+                                 "coarse.fuse.0.0.weight", "fine.fuse.0.0.weight", "up.0.weight"):
                         path = f"{decoder}.{name}"
                         tracked_weights[path] = model.get_parameter(path)
                 before = {name: p.detach().clone() for name, p in tracked_weights.items()}

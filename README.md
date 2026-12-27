@@ -1,13 +1,13 @@
 # TwinLiteNetNG
 
-A lightweight PyTorch model for drivable area (DA) and lane line (LL) segmentation, based on [TwinLiteNet+](https://github.com/chequanghuy/TwinLiteNetPlus). A shared encoder feeds two independent decoders. Train both tasks together or either one separately.
+A lightweight PyTorch model for drivable area (DA) and lane line (LL) segmentation, based on [TwinLiteNet+](https://github.com/chequanghuy/TwinLiteNetPlus). A shared encoder feeds two independent decoders, each with residual ConvSwiGLU after both RGB fusion stages. Train both tasks together or either one separately.
 
 | Model | Parameters (DA + LL) |
 |---|---:|
-| `nano` | 22,383 |
-| `small` | 112,019 |
-| `medium` | 535,395 |
-| `large` | 2,592,595 |
+| `nano` | 34,499 |
+| `small` | 123,020 |
+| `medium` | 482,032 |
+| `large` | 1,954,603 |
 
 ## Setup
 
@@ -46,7 +46,7 @@ Weights are saved to `testv3/model_<epoch>.pth`. To resume, add `--resume testv3
 
 ## Evaluation and inference
 
-Use the same `--config` and `--task` as training. Original TwinLiteNet+ weights are incompatible with NG.
+Use the same `--config` and `--task` as training. Train from scratch: original TwinLiteNet+ and earlier NG checkpoints are incompatible with this ESP + RMSNorm architecture.
 
 ```sh
 uv run twinlitenetng eval --config large --weight testv3/checkpoint.pth.tar

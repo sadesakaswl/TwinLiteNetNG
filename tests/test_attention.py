@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from twinlitenetng.model import CAAM, LinearCAAMProjection, PixelRMSNorm, SingleLiteNetPlus, TwinLiteNetPlus
+from twinlitenetng.model import CAAM, PixelRMSNorm, SingleLiteNetPlus, TwinLiteNetPlus
 
 
 def reference_attention(query: Tensor, key: Tensor, value: Tensor, **_kwargs: float) -> Tensor:
@@ -100,14 +100,13 @@ class LinearCAAMTests(unittest.TestCase):
         self.addCleanup(torch.set_num_threads, old_threads)
 
     @torch.no_grad()
-    def test_projection_normalizes_channels_and_adds_bias_before_silu(self) -> None:
-        projection = LinearCAAMProjection(4, 2)
-        projection[1].bias.copy_(torch.tensor([0.5, -0.5]))
-        x = torch.randn(2, 4, 3, 5)
-        z = projection[0](x.movedim(1, -1))
+    def test_attention_projection_normalizes_last_axis_before_silu(self) -> None:
+        projection = CAAM(8, 8, (2, 4)).conv_out
+        self.assertIs(type(projection[1]), nn.RMSNorm)
+        x = torch.randn(2, 8, 3, 5, 4)
+        z = projection[0](x)
         rms = (z.square().mean(dim=-1, keepdim=True) + 1e-5).sqrt()
-        expected = nn.functional.silu(z / rms + projection[1].bias)
-        torch.testing.assert_close(projection(x), expected.movedim(-1, 1))
+        torch.testing.assert_close(projection(x), nn.functional.silu(z / rms))
 
     @torch.no_grad()
     def test_default_models_use_linear_caam(self) -> None:
@@ -119,7 +118,7 @@ class LinearCAAMTests(unittest.TestCase):
                     self.assertIsInstance(model.caam.get_submodule(name), nn.Linear)
                 self.assertEqual(
                     tuple(type(layer) for layer in model.conv_caam),
-                    (nn.Linear, PixelRMSNorm, nn.SiLU),
+                    (nn.Conv2d, PixelRMSNorm, nn.SiLU),
                 )
                 outputs = model(x)
                 if head_count == 1:

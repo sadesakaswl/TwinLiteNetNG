@@ -62,7 +62,7 @@ class CAAM(nn.Module):
         self.proj_query = nn.Linear(feat_in, feat_inner)
         self.proj_key = nn.Linear(feat_in, feat_inner)
         self.proj_value = nn.Linear(feat_in, feat_inner)
-        self.conv_out = nn.Sequential(nn.Linear(feat_inner, feat_in, bias=False), PixelRMSNorm(feat_in), nn.SiLU())
+        self.conv_out = nn.Sequential(nn.Linear(feat_inner, feat_in, bias=False), nn.RMSNorm(feat_in, eps=1e-5), nn.SiLU())
         self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -97,32 +97,7 @@ class CAAM(nn.Module):
 
         out = F.scaled_dot_product_attention(query, key, value, scale=1.0, dropout_p=0.0)
         out = out.reshape(B, -1, rH, rW, value.shape[-1]) # [B, bin_num_h * bin_num_w, rH, rW, C//2]
-        out = patch_recover(self.conv_out[0](out), self.bin_size)
-        return residual + self.conv_out[2](self.conv_out[1](out))
-
-
-class LinearCAAMProjection(nn.Sequential):
-    def __init__(self, in_channels: int, out_channels: int) -> None:
-        super().__init__(
-            nn.Linear(in_channels, out_channels, bias=False),
-            PixelRMSNorm(out_channels),
-            nn.SiLU(),
-        )
-
-    def forward(self, x: Tensor) -> Tensor:
-        x = self[0](x.movedim(1, -1)).movedim(-1, 1)
-        return self[2](self[1](x))
-
-
-class Downsample(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int) -> None:
-        super().__init__()
-        self.conv = nn.Conv2d(in_channels, out_channels, 3, stride=2, padding=1, bias=False)
-        self.bn = PixelRMSNorm(out_channels)  # Keep the stem's state_dict keys stable.
-        self.act = nn.SiLU()
-
-    def forward(self, x: Tensor) -> Tensor:
-        return self.act(self.bn(self.conv(x)))
+        return residual + patch_recover(self.conv_out(out), self.bin_size)
 
 
 class PixelRMSNorm(nn.RMSNorm):
@@ -134,184 +109,6 @@ class PixelRMSNorm(nn.RMSNorm):
 
     def forward(self, x: Tensor) -> Tensor:
         return (super().forward(x.movedim(1, -1)) + self.bias).movedim(-1, 1)
-
-
-class SpatialLinear(nn.Module):
-    """Filter spatially before mixing channels per pixel."""
-
-    def __init__(self, in_channels: int, out_channels: int) -> None:
-        super().__init__()
-        self.spatial = nn.Conv2d(in_channels, in_channels, 3, padding=1, groups=in_channels, bias=False)
-        self.mix = nn.Linear(in_channels, out_channels, bias=False)
-        self.norm = PixelRMSNorm(out_channels)
-        self.act = nn.SiLU()
-
-    def forward(self, x: Tensor) -> Tensor:
-        x = self.spatial(x)
-        x = self.mix(x.movedim(1, -1)).movedim(-1, 1)
-        return self.act(self.norm(x))
-
-
-class SplitSpatialMixer(nn.Module):
-    """Keep the identity split separate and accumulate filtered splits from local to wide."""
-
-    def __init__(self, channels: int, dilations: tuple[int, int, int] = (1, 2, 4)) -> None:
-        super().__init__()
-        width = channels // 4
-        if width == 0:
-            raise ValueError("SplitSpatialMixer requires at least four channels")
-        self.split_sizes = (channels - 3 * width, width, width, width)
-        self.branches = nn.ModuleList([
-            nn.Identity(),
-            *(
-                nn.Conv2d(width, width, 3, padding=dilation, dilation=dilation,
-                          groups=width, bias=False)
-                for dilation in dilations
-            ),
-        ])
-
-    def forward(self, x: Tensor) -> Tensor:
-        splits = x.split(self.split_sizes, dim=1)
-        identity, local, medium, wide = [branch(split) for branch, split in zip(self.branches, splits)]
-        medium = medium + local
-        wide = wide + medium
-        return torch.cat((identity, local, medium, wide), dim=1)
-
-
-class SwiGLU(nn.Module):
-    """Gate each pixel's channel projection with a separate SiLU projection."""
-
-    def __init__(self, channels: int) -> None:
-        super().__init__()
-        hidden = channels
-        self.gate = nn.Linear(channels, hidden, bias=False)
-        self.value = nn.Linear(channels, hidden, bias=False)
-        self.proj = nn.Linear(hidden, channels, bias=False)
-
-    def forward(self, x: Tensor) -> Tensor:
-        return self.proj(F.silu(self.gate(x)) * self.value(x))
-
-
-class SpatialChannelMixer(nn.Module):
-    """Mix nearby pixels and project channels with three matrices."""
-
-    def __init__(
-        self, channels: int, *, dilations: tuple[int, int, int] = (1, 2, 4),
-        use_eca: bool = False, drop_path: float = 0.0,
-    ) -> None:
-        super().__init__()
-        from torchvision.ops import StochasticDepth
-
-        self.spatial = SplitSpatialMixer(channels, dilations)
-        self.mlp = nn.Sequential(nn.RMSNorm(channels, eps=1e-6), SwiGLU(channels))
-        # Damp the residual without making it negligible in a shallow stage.
-        self.layer_scale = nn.Parameter(torch.full((channels,), 0.1))
-
-        self.eca = nn.Conv1d(1, 1, kernel_size=3, padding=1, bias=False) if use_eca else None
-        self.drop_path = StochasticDepth(drop_path, mode="row")
-
-    def forward(self, x: Tensor) -> Tensor:
-        # Linear acts on channels independently at each pixel, not on flattened images.
-        features = self.spatial(x).movedim(1, -1)
-        residual = self.mlp(features).movedim(-1, 1)
-        if self.eca is not None:
-            pooled = residual.mean(dim=(2, 3)).unsqueeze(1)
-            gate = self.eca(pooled).sigmoid().squeeze(1)
-            residual = residual * gate[:, :, None, None]
-        residual = residual * self.layer_scale.to(dtype=residual.dtype)[None, :, None, None]
-        return x + self.drop_path(residual)
-
-
-class Encoder(nn.Module):
-    def __init__(self, config: str) -> None:
-        super().__init__()
-        model_cfg = MODEL_CONFIGS[config]
-        channels = model_cfg["channels"]
-        self.level1 = Downsample(CHANNELS, channels[0])
-        self.sample1 = nn.AvgPool2d(3, stride=2, padding=1)
-        self.sample2 = nn.AvgPool2d(3, stride=2, padding=1)
-        self.b1 = nn.Sequential(
-            nn.Conv2d(channels[0] + CHANNELS, channels[1], 3, padding=1, bias=False),
-            PixelRMSNorm(channels[1]),
-            nn.SiLU(),
-        )
-        self.level2_0 = Downsample(channels[1], channels[2])
-
-        def make_stage(width: int, depth: int, dilations: tuple[int, int, int]) -> nn.ModuleList:
-            return nn.ModuleList(
-                SpatialChannelMixer(
-                    width, dilations=dilations,
-                    use_eca=i == depth - 1,
-                    drop_path=0.1 * i / max(depth - 1, 1),
-                )
-                for i in range(depth)
-            )
-
-        self.level2 = make_stage(channels[2], model_cfg["p"], (1, 2, 4))
-        coarse_width = channels[3] + CHANNELS
-        self.b2 = SpatialLinear(coarse_width, coarse_width)
-        self.level3_0 = Downsample(coarse_width, channels[3])
-        self.level3 = make_stage(channels[3], model_cfg["q"], (1, 4, 8))
-        self.b3 = SpatialLinear(channels[4], channels[2])
-
-    def forward(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Return 1/8 encoder features and learned 1/2 and 1/4 skips."""
-        stem = self.level1(input)
-        half = self.sample1(input)
-        quarter = self.sample2(half)
-        fine = self.b1(torch.cat([stem, half], 1))
-        first = x = self.level2_0(fine)
-        for layer in self.level2:
-            x = layer(x)
-        coarse = self.b2(torch.cat([x, first, quarter], 1))
-        first = x = self.level3_0(coarse)
-        for layer in self.level3:
-            x = layer(x)
-        return self.b3(torch.cat([first, x], 1)), fine, coarse
-
-
-class SkipProjection(nn.Module):
-    """Compress learned encoder taps per pixel with a shared coarse projection.
-
-    Dual-task models pass ``fine_tasks`` to create one fine projection per task;
-    single-task models keep a single ``fine`` projection.
-    """
-
-    def __init__(
-        self, channels: tuple[int, int, int, int, int], *, fine_tasks: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__()
-        if len(set(fine_tasks)) != len(fine_tasks):
-            raise ValueError(f"duplicate fine projection tasks: {fine_tasks}")
-        self.fine_tasks = fine_tasks
-        if fine_tasks:
-            for task in fine_tasks:
-                self.add_module(
-                    f"fine_{task}", nn.Linear(channels[1], min(channels[0], 8), bias=False),
-                )
-        else:
-            self.fine = nn.Linear(channels[1], min(channels[0], 8), bias=False)
-        self.coarse = nn.Linear(channels[3] + CHANNELS, channels[0], bias=False)
-
-    def _fine_projection(self, task: str | None) -> nn.Linear:
-        if not self.fine_tasks:
-            if task is not None:
-                raise ValueError("single-task skip projection does not accept a task")
-            return self.fine
-        if task is None:
-            raise ValueError(f"task is required; expected one of {self.fine_tasks}")
-        if task not in self.fine_tasks:
-            raise ValueError(f"unknown fine projection task {task!r}; expected one of {self.fine_tasks}")
-        return getattr(self, f"fine_{task}")
-
-    def project_fine(self, fine: Tensor, task: str | None = None) -> Tensor:
-        return self._fine_projection(task)(fine.movedim(1, -1)).movedim(-1, 1)
-
-    def project_coarse(self, coarse: Tensor) -> Tensor:
-        return self.coarse(coarse.movedim(1, -1)).movedim(-1, 1)
-
-    def forward(self, fine: Tensor, coarse: Tensor, task: str | None = None) -> tuple[Tensor, Tensor]:
-        return self.project_fine(fine, task), self.project_coarse(coarse)
 
 
 class GroupRMSNorm(nn.Module):
@@ -337,116 +134,172 @@ class GroupRMSNorm(nn.Module):
         return y.to(x.dtype)
 
 
-class UpBlock(nn.Module):
-    def __init__(
-        self, in_channels: int, out_channels: int, kernel: tuple[int, int], *, linear_fusion: bool = False,
-    ) -> None:
-        super().__init__()
-        self.mix = nn.Linear(in_channels, out_channels, bias=False)
-        self.spatial = nn.Conv2d(
-            out_channels, out_channels, kernel, padding=(kernel[0] // 2, kernel[1] // 2), bias=False,
+class ConvNormAct(nn.Sequential):
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1, *, decoder: bool = False) -> None:
+        super().__init__(
+            nn.Conv2d(in_channels, out_channels, 3, stride=stride, padding=1, bias=False),
+            GroupRMSNorm(2, out_channels) if decoder else PixelRMSNorm(out_channels),
+            nn.SiLU(),
         )
-        self.norm = GroupRMSNorm(2 if out_channels % 2 == 0 else 1, out_channels)
-        self.linear_fusion = linear_fusion
-        if linear_fusion:
-            self.gate = nn.Linear(2 * out_channels, out_channels, bias=False)
-            self.skip_proj = nn.Linear(out_channels, out_channels, bias=False)
-            # Start with the same half-strength skip residual as the cheap gate.
-            nn.init.zeros_(self.gate.weight)
-            nn.init.eye_(self.skip_proj.weight)
-        else:
-            self.gate_scale = nn.Parameter(torch.zeros(out_channels))
-            self.gate_bias = nn.Parameter(torch.zeros(out_channels))
 
-    def forward(self, x: Tensor, skip: Tensor) -> Tensor:
-        # Narrow the decoder features before upsampling to the skip resolution.
-        x = self.mix(x.movedim(1, -1)).movedim(-1, 1)
-        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
-        x = F.silu(self.norm(x + self.spatial(x)))
-        if self.linear_fusion:
-            skip = skip.movedim(1, -1)
-            gate = torch.sigmoid(self.gate(torch.cat((x.movedim(1, -1), skip), dim=-1)))
-            return x + (gate * self.skip_proj(skip)).movedim(-1, 1)
-        gate = torch.sigmoid(x * self.gate_scale[None, :, None, None] + self.gate_bias[None, :, None, None])
-        return x + gate.to(x.dtype) * skip
+
+def _separable(in_channels: int, out_channels: int, kernel: int, dilation: int = 1) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv2d(in_channels, in_channels, kernel, padding=(kernel // 2) * dilation,
+                  dilation=dilation, groups=in_channels, bias=False),
+        nn.Conv2d(in_channels, out_channels, 1, bias=False),
+    )
+
+
+class _ESP(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, *, downsample: bool) -> None:
+        super().__init__()
+        width = out_channels // 5
+        self.downsample = downsample
+        self.reduce = (nn.Conv2d(in_channels, width, 3, stride=2, padding=1, bias=False)
+                       if downsample else _separable(in_channels, width, 1))
+        self.branches = nn.ModuleList()
+        for dilation in (1, 2, 4, 8, 16):
+            channels = out_channels - 4 * width if dilation == 1 else width
+            self.branches.append(
+                nn.Conv2d(width, channels, 3, padding=dilation, dilation=dilation, bias=False)
+                if downsample else _separable(width, channels, 3, dilation)
+            )
+        self.norm = PixelRMSNorm(out_channels)
+
+    def forward(self, x: Tensor) -> Tensor:
+        reduced = self.reduce(x)
+        d1, d2, d4, d8, d16 = [branch(reduced) for branch in self.branches]
+        # Plus keeps the first branch separate; it also carries any remainder channels.
+        d4 = d4 + d2
+        d8 = d8 + d4
+        d16 = d16 + d8
+        fused = torch.cat((d1, d2, d4, d8, d16), dim=1)
+        if not self.downsample:
+            fused = fused + x
+        return F.silu(self.norm(fused))
+
+
+class StrideESP(_ESP):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__(in_channels, out_channels, downsample=True)
+
+
+class DepthwiseESP(_ESP):
+    def __init__(self, channels: int) -> None:
+        super().__init__(channels, channels, downsample=False)
+
+
+class Encoder(nn.Module):
+    def __init__(self, config: str) -> None:
+        super().__init__()
+        cfg = MODEL_CONFIGS[config]
+        stem, fine, mid, deep, merged = cfg["channels"]
+        self.level1 = ConvNormAct(CHANNELS, stem, stride=2)
+        self.pool = nn.AvgPool2d(3, stride=2, padding=1)
+        self.b1 = ConvNormAct(stem + CHANNELS, fine)
+        self.level2_0 = StrideESP(fine, mid)
+        self.level2 = nn.Sequential(*(DepthwiseESP(mid) for _ in range(cfg["p"])))
+        self.b2 = ConvNormAct(2 * mid + CHANNELS, 2 * mid + CHANNELS)
+        self.level3_0 = StrideESP(2 * mid + CHANNELS, deep)
+        self.level3 = nn.Sequential(*(DepthwiseESP(deep) for _ in range(cfg["q"])))
+        self.b3 = ConvNormAct(merged, mid)
+
+    def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        half = self.pool(x)
+        quarter = self.pool(half)
+        fine = self.b1(torch.cat((self.level1(x), half), dim=1))
+        mid = self.level2_0(fine)
+        coarse = self.b2(torch.cat((self.level2(mid), mid, quarter), dim=1))
+        deep = self.level3_0(coarse)
+        encoded = self.b3(torch.cat((deep, self.level3(deep)), dim=1))
+        return encoded, half, quarter
+
+
+def _upsample(in_channels: int, out_channels: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.ConvTranspose2d(in_channels, out_channels, 2, stride=2, bias=False),
+        GroupRMSNorm(2, out_channels),
+        nn.SiLU(),
+    )
+
+
+class ConvSwiGLU(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        hidden = 2 * channels
+        self.norm = nn.RMSNorm(channels, eps=1e-5)
+        self.gate = nn.Linear(channels, hidden, bias=False)
+        self.value = nn.Linear(channels, hidden, bias=False)
+        self.spatial = nn.Conv2d(hidden, hidden, 3, padding=1, groups=hidden, bias=False)
+        self.proj = nn.Linear(hidden, channels, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        z = self.norm(x.movedim(1, -1))
+        gate = self.spatial(self.gate(z).movedim(-1, 1))
+        update = self.proj(F.silu(gate.movedim(1, -1)) * self.value(z))
+        return x + update.movedim(-1, 1)
+
+
+class UpBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.up = _upsample(in_channels, out_channels)
+        self.fuse = nn.Sequential(
+            ConvNormAct(out_channels + CHANNELS, out_channels, decoder=True),
+            ConvNormAct(out_channels, out_channels, decoder=True),
+        )
+        self.refine = ConvSwiGLU(out_channels)
+
+    def forward(self, x: Tensor, rgb: Tensor) -> Tensor:
+        # Stride-2 pooling rounds up on odd sizes; trim the extra row or column.
+        x = self.up(x)[..., :rgb.shape[-2], :rgb.shape[-1]]
+        return self.refine(self.fuse(torch.cat((x, rgb), dim=1)))
 
 
 class Decoder(nn.Module):
-    def __init__(self, channels: tuple[int, int, int, int, int], *, directional: bool = False) -> None:
+    def __init__(self, channels: tuple[int, int, int, int, int]) -> None:
         super().__init__()
-        fine_width = min(channels[0], 8)
-        self.directional = directional
-        self.coarse = UpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
-        kernel = (5, 3) if directional else (3, 3)
-        self.fine = UpBlock(channels[0], fine_width, kernel)
-        self.refine = nn.Sequential(
-            nn.Conv2d(fine_width, fine_width, kernel, padding=self.fine.spatial.padding, bias=False),
-            GroupRMSNorm(self.fine.norm.num_groups, fine_width),
-            nn.SiLU(),
-        )
-        self.refine_mix = nn.Linear(fine_width, fine_width, bias=False)
-        if directional:
-            # Predict four subpixel offsets per class for learned 2x upsampling.
-            self.classifier = nn.Linear(fine_width, 2 * 4)
-            self.pixel_shuffle = nn.PixelShuffle(2)
-        else:
-            self.classifier = nn.Linear(fine_width, 2)
+        self.coarse = UpBlock(channels[1], channels[0])
+        self.fine = UpBlock(channels[0], 8)
+        self.up = _upsample(8, 2)
+        self.classifier = nn.Conv2d(2, 2, 3, padding=1, bias=False)
 
     def forward(self, x: Tensor, fine: Tensor, coarse: Tensor, size: tuple[int, int]) -> Tensor:
         x = self.fine(self.coarse(x, coarse), fine)
-        refined = self.refine_mix(self.refine(x).movedim(1, -1))
-        logits = self.classifier(x.movedim(1, -1) + refined).movedim(-1, 1)
-        if not self.directional:
-            return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
-        # Odd inputs have ceil(H / 2) half-resolution features; crop the extra row/column.
-        logits = self.pixel_shuffle(logits)
-        return logits[..., :size[0], :size[1]]
+        return self.classifier(self.up(x)[..., :size[0], :size[1]])
 
 
 class _LiteNetBase(nn.Module):
-    def __init__(self, config: str, *, fine_tasks: tuple[str, ...] = ()) -> None:
+    def __init__(self, config: str) -> None:
         super().__init__()
         self.channels = MODEL_CONFIGS[config]["channels"]
-        width = self.channels[2]
         self.encoder = Encoder(config)
+        width = self.channels[2]
         self.caam = CAAM(width, width, (2, 4))
-        self.conv_caam = LinearCAAMProjection(width, self.channels[1])
-        self.skip_projection = SkipProjection(self.channels, fine_tasks=fine_tasks)
+        self.conv_caam = ConvNormAct(width, self.channels[1])
 
-    def _encoder_features(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        encoded, fine, coarse = self.encoder(input)
-        features = self.conv_caam(self.caam(encoded))
-        return features, fine, coarse
-
-    def _features(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        features, fine, coarse = self._encoder_features(input)
-        fine, coarse = self.skip_projection(fine, coarse)
-        return features, fine, coarse
+    def _features(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        encoded, fine, coarse = self.encoder(x)
+        return self.conv_caam(self.caam(encoded)), fine, coarse
 
 
 class SingleLiteNetPlus(_LiteNetBase):
-    def __init__(self, config: str = "nano", *, directional: bool = False) -> None:
+    def __init__(self, config: str = "nano") -> None:
         super().__init__(config)
-        self.decoder = Decoder(self.channels, directional=directional)
+        self.decoder = Decoder(self.channels)
 
     def forward(self, input: Tensor) -> Tensor:
-        features, fine, coarse = self._features(input)
-        return self.decoder(features, fine, coarse, (input.size(-2), input.size(-1)))
+        return self.decoder(*self._features(input), input.shape[-2:])
 
 
 class TwinLiteNetPlus(_LiteNetBase):
     def __init__(self, config: str = "nano") -> None:
-        super().__init__(config, fine_tasks=("da", "ll"))
+        super().__init__(config)
         self.decoder_da = Decoder(self.channels)
-        self.decoder_ll = Decoder(self.channels, directional=True)
+        self.decoder_ll = Decoder(self.channels)
 
     def forward(self, input: Tensor) -> tuple[Tensor, Tensor]:
-        features, fine, coarse = self._encoder_features(input)
-        size = (input.size(-2), input.size(-1))
-        coarse = self.skip_projection.project_coarse(coarse)
-        da_fine = self.skip_projection.project_fine(fine, "da")
-        ll_fine = self.skip_projection.project_fine(fine, "ll")
-        return (
-            self.decoder_da(features, da_fine, coarse, size),
-            self.decoder_ll(features, ll_fine, coarse, size),
-        )
+        features = self._features(input)
+        size = input.shape[-2:]
+        return self.decoder_da(*features, size), self.decoder_ll(*features, size)
