@@ -114,11 +114,11 @@ class LinearCAAMProjection(nn.Sequential):
         return self[2](self[1](x))
 
 
-class Stem(nn.Module):
-    def __init__(self, channels: int) -> None:
+class Downsample(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
-        self.conv = nn.Conv2d(CHANNELS, channels, 3, stride=2, padding=1, bias=False)
-        self.bn = PixelRMSNorm(channels)  # Keep the stem's state_dict keys stable.
+        self.conv = nn.Conv2d(in_channels, out_channels, 3, stride=2, padding=1, bias=False)
+        self.bn = PixelRMSNorm(out_channels)  # Keep the stem's state_dict keys stable.
         self.act = nn.SiLU()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -137,22 +137,11 @@ class PixelRMSNorm(nn.RMSNorm):
 
 
 class SpatialLinear(nn.Module):
-    """Filter spatially (and optionally downsample) before mixing channels per pixel."""
+    """Filter spatially before mixing channels per pixel."""
 
-    def __init__(self, in_channels: int, out_channels: int, *, stride: int = 1) -> None:
+    def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
-        if stride == 2:
-            self.spatial = nn.Sequential(
-                nn.Conv2d(in_channels, in_channels, (7, 1), stride=(2, 1), padding=(3, 0),
-                          groups=in_channels, bias=False),
-                nn.Conv2d(in_channels, in_channels, (1, 7), stride=(1, 2), padding=(0, 3),
-                          groups=in_channels, bias=False),
-            )
-        else:
-            self.spatial = nn.Conv2d(
-                in_channels, in_channels, 3, stride=stride, padding=1,
-                groups=in_channels, bias=False,
-            )
+        self.spatial = nn.Conv2d(in_channels, in_channels, 3, padding=1, groups=in_channels, bias=False)
         self.mix = nn.Linear(in_channels, out_channels, bias=False)
         self.norm = PixelRMSNorm(out_channels)
         self.act = nn.SiLU()
@@ -164,10 +153,7 @@ class SpatialLinear(nn.Module):
 
 
 class SplitSpatialMixer(nn.Module):
-    """Keep one channel split local and filter the other three spatially.
-
-    Each depthwise 3x3 branch uses its stage's dilation as padding.
-    """
+    """Keep the identity split separate and accumulate filtered splits from local to wide."""
 
     def __init__(self, channels: int, dilations: tuple[int, int, int] = (1, 2, 4)) -> None:
         super().__init__()
@@ -186,7 +172,10 @@ class SplitSpatialMixer(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         splits = x.split(self.split_sizes, dim=1)
-        return torch.cat([branch(split) for branch, split in zip(self.branches, splits)], dim=1)
+        identity, local, medium, wide = [branch(split) for branch, split in zip(self.branches, splits)]
+        medium = medium + local
+        wide = wide + medium
+        return torch.cat((identity, local, medium, wide), dim=1)
 
 
 class SwiGLU(nn.Module):
@@ -238,11 +227,15 @@ class Encoder(nn.Module):
         super().__init__()
         model_cfg = MODEL_CONFIGS[config]
         channels = model_cfg["channels"]
-        self.level1 = Stem(channels[0])
+        self.level1 = Downsample(CHANNELS, channels[0])
         self.sample1 = nn.AvgPool2d(3, stride=2, padding=1)
         self.sample2 = nn.AvgPool2d(3, stride=2, padding=1)
-        self.b1 = SpatialLinear(channels[0] + CHANNELS, channels[1])
-        self.level2_0 = SpatialLinear(channels[1], channels[2], stride=2)
+        self.b1 = nn.Sequential(
+            nn.Conv2d(channels[0] + CHANNELS, channels[1], 3, padding=1, bias=False),
+            PixelRMSNorm(channels[1]),
+            nn.SiLU(),
+        )
+        self.level2_0 = Downsample(channels[1], channels[2])
 
         def make_stage(width: int, depth: int, dilations: tuple[int, int, int]) -> nn.ModuleList:
             return nn.ModuleList(
@@ -257,7 +250,7 @@ class Encoder(nn.Module):
         self.level2 = make_stage(channels[2], model_cfg["p"], (1, 2, 4))
         coarse_width = channels[3] + CHANNELS
         self.b2 = SpatialLinear(coarse_width, coarse_width)
-        self.level3_0 = SpatialLinear(coarse_width, channels[3], stride=2)
+        self.level3_0 = Downsample(coarse_width, channels[3])
         self.level3 = make_stage(channels[3], model_cfg["q"], (1, 4, 8))
         self.b3 = SpatialLinear(channels[4], channels[2])
 
@@ -351,8 +344,7 @@ class UpBlock(nn.Module):
         super().__init__()
         self.mix = nn.Linear(in_channels, out_channels, bias=False)
         self.spatial = nn.Conv2d(
-            out_channels, out_channels, kernel, padding=(kernel[0] // 2, kernel[1] // 2),
-            groups=out_channels, bias=False,
+            out_channels, out_channels, kernel, padding=(kernel[0] // 2, kernel[1] // 2), bias=False,
         )
         self.norm = GroupRMSNorm(2 if out_channels % 2 == 0 else 1, out_channels)
         self.linear_fusion = linear_fusion
@@ -385,8 +377,14 @@ class Decoder(nn.Module):
         fine_width = min(channels[0], 8)
         self.directional = directional
         self.coarse = UpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
-        # Give the lane head a vertical bias plus horizontal neighbors in one pass.
-        self.fine = UpBlock(channels[0], fine_width, (5, 3) if directional else (3, 3))
+        kernel = (5, 3) if directional else (3, 3)
+        self.fine = UpBlock(channels[0], fine_width, kernel)
+        self.refine = nn.Sequential(
+            nn.Conv2d(fine_width, fine_width, kernel, padding=self.fine.spatial.padding, bias=False),
+            GroupRMSNorm(self.fine.norm.num_groups, fine_width),
+            nn.SiLU(),
+        )
+        self.refine_mix = nn.Linear(fine_width, fine_width, bias=False)
         if directional:
             # Predict four subpixel offsets per class for learned 2x upsampling.
             self.classifier = nn.Linear(fine_width, 2 * 4)
@@ -396,7 +394,8 @@ class Decoder(nn.Module):
 
     def forward(self, x: Tensor, fine: Tensor, coarse: Tensor, size: tuple[int, int]) -> Tensor:
         x = self.fine(self.coarse(x, coarse), fine)
-        logits = self.classifier(x.movedim(1, -1)).movedim(-1, 1)
+        refined = self.refine_mix(self.refine(x).movedim(1, -1))
+        logits = self.classifier(x.movedim(1, -1) + refined).movedim(-1, 1)
         if not self.directional:
             return F.interpolate(logits, size=size, mode="bilinear", align_corners=False)
         # Odd inputs have ceil(H / 2) half-resolution features; crop the extra row/column.

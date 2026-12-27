@@ -15,7 +15,7 @@ class DecoderTests(unittest.TestCase):
         spatial = fine.spatial
         self.assertEqual(spatial.kernel_size, (5, 3))
         self.assertEqual(spatial.padding, (2, 1))
-        self.assertEqual(spatial.groups, 2)
+        self.assertEqual(spatial.groups, 1)
         self.assertIsNone(spatial.bias)
         self.assertIsInstance(fine.norm, GroupRMSNorm)
         self.assertEqual(fine.norm.num_groups, 2)
@@ -24,17 +24,35 @@ class DecoderTests(unittest.TestCase):
         drivable = Decoder((2, 2, 4, 4, 8), directional=False).eval().fine.spatial
         self.assertEqual(drivable.kernel_size, (3, 3))
         self.assertEqual(drivable.padding, (1, 1))
-        self.assertEqual(drivable.groups, 2)
+        self.assertEqual(drivable.groups, 1)
         self.assertIsNone(drivable.bias)
 
         x = torch.arange(48, dtype=torch.float32).reshape(1, 2, 4, 6)
         with torch.no_grad():
             spatial.weight.zero_()
-            spatial.weight[0, 0, 2, 2] = 1.0
+            spatial.weight[0, 1, 2, 2] = 1.0
             y = spatial(x)
         self.assertEqual(y.shape, x.shape)
-        torch.testing.assert_close(y[0, 0, 1:3, 1:5], x[0, 0, 1:3, 2:6])
+        torch.testing.assert_close(y[0, 0, 1:3, 1:5], x[0, 1, 1:3, 2:6])
         torch.testing.assert_close(y[0, 1], torch.zeros_like(y[0, 1]))
+
+    def test_residual_refinement_after_fine_fusion(self) -> None:
+        for directional, kernel in ((False, (3, 3)), (True, (5, 3))):
+            decoder = Decoder((4, 8, 16, 32, 64), directional=directional)
+            self.assertEqual(decoder.refine[0].kernel_size, kernel)
+            self.assertEqual(decoder.coarse.spatial.groups, 1)
+            self.assertEqual(decoder.refine[0].groups, 1)
+            x, fine, coarse = torch.randn(1, 8, 2, 3), torch.randn(1, 4, 8, 12), torch.randn(1, 4, 4, 6)
+            fused = decoder.fine(decoder.coarse(x, coarse), fine)
+            residual = decoder.refine_mix(decoder.refine(fused).movedim(1, -1))
+            expected = fused.movedim(1, -1) + residual
+            with decoder.classifier.register_forward_pre_hook(
+                lambda _, args: torch.testing.assert_close(args[0], expected)
+            ):
+                output = decoder(x, fine, coarse, (16, 24))
+            output.square().mean().backward()
+            for layer in (decoder.refine[0], decoder.refine_mix):
+                self.assertGreater(layer.weight.grad.abs().sum().item(), 0)
 
     def test_lane_decoder_pixel_shuffle_ordering_and_odd_crop(self) -> None:
         decoder = Decoder((2, 2, 4, 4, 8), directional=True).eval()

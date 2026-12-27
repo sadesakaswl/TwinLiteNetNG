@@ -9,6 +9,7 @@ from twinlitenetng.engine import create_model, load_model
 from twinlitenetng.model import (
     Encoder,
     GroupRMSNorm,
+    Downsample,
     PixelRMSNorm,
     SingleLiteNetPlus,
     SpatialChannelMixer,
@@ -23,18 +24,31 @@ class EncoderTests(unittest.TestCase):
         for config in MODEL_CONFIGS:
             with self.subTest(config=config):
                 encoder = Encoder(config)
-                fusions = (encoder.b1, encoder.b2, encoder.b3)
+                conv, norm, act = encoder.b1
+                self.assertIsInstance(conv, nn.Conv2d)
+                self.assertEqual(conv.kernel_size, (3, 3))
+                self.assertEqual(conv.stride, (1, 1))
+                self.assertEqual(conv.padding, (1, 1))
+                self.assertEqual(conv.groups, 1)
+                self.assertIsNone(conv.bias)
+                self.assertIsInstance(norm, PixelRMSNorm)
+                self.assertIsInstance(act, nn.SiLU)
+                fusions = (encoder.b2, encoder.b3)
                 downsamplers = (encoder.level2_0, encoder.level3_0)
-                for block in (*fusions, *downsamplers):
+                for block in fusions:
                     self.assertIsInstance(block, SpatialLinear)
                     self.assertIsInstance(block.mix, nn.Linear)
                     self.assertIsInstance(block.act, nn.SiLU)
-                for block in fusions:
                     self.assert_depthwise(block.spatial, (3, 3), (1, 1), (1, 1))
                 for block in downsamplers:
-                    vertical, horizontal = block.spatial
-                    self.assert_depthwise(vertical, (7, 1), (2, 1), (3, 0))
-                    self.assert_depthwise(horizontal, (1, 7), (1, 2), (0, 3))
+                    self.assertIsInstance(block, Downsample)
+                    self.assertEqual(block.conv.kernel_size, (3, 3))
+                    self.assertEqual(block.conv.stride, (2, 2))
+                    self.assertEqual(block.conv.padding, (1, 1))
+                    self.assertEqual(block.conv.groups, 1)
+                    self.assertIsNone(block.conv.bias)
+                    self.assertIsInstance(block.bn, PixelRMSNorm)
+                    self.assertIsInstance(block.act, nn.SiLU)
                 for stage, rates in ((encoder.level2, (1, 2, 4)), (encoder.level3, (1, 4, 8))):
                     for block in stage:
                         self.assertIsInstance(block, SpatialChannelMixer)
@@ -54,20 +68,16 @@ class EncoderTests(unittest.TestCase):
         self.assertEqual(conv.out_channels, conv.in_channels)
         self.assertIsNone(conv.bias)
 
-    def test_spatial_linear_downsamples_before_per_pixel_mixing(self) -> None:
-        block = SpatialLinear(8, 16, stride=2).eval()
-        mix_inputs = []
-        with torch.inference_mode(), block.mix.register_forward_pre_hook(
-            lambda _module, args: mix_inputs.append(args[0].shape)
-        ):
+    def test_downsample_rounds_odd_dimensions_up(self) -> None:
+        block = Downsample(8, 16).eval()
+        with torch.inference_mode():
             for height, width in ((11, 17), (12, 16), (11, 16), (12, 17)):
                 with self.subTest(height=height, width=width):
                     h, w = (height + 1) // 2, (width + 1) // 2
                     output = block(torch.randn(1, 8, height, width))
-                    self.assertEqual(mix_inputs.pop(), (1, h, w, 8))
                     self.assertEqual(output.shape, (1, 16, h, w))
 
-    def test_spatial_mixer_filters_separate_channel_splits(self) -> None:
+    def test_spatial_mixer_accumulates_dilated_branches_without_identity(self) -> None:
         spatial = SpatialChannelMixer(9).spatial
         identity, dilation1, dilation2, dilation4 = spatial.branches
         self.assertIsInstance(identity, nn.Identity)
@@ -82,6 +92,8 @@ class EncoderTests(unittest.TestCase):
         expected[0, 3:5, 3:6, 3:6] = impulse[3:5, None, None]
         expected[0, 5:7, 2:7:2, 2:7:2] = impulse[5:7, None, None]
         expected[0, 7:, ::4, ::4] = impulse[7:, None, None]
+        expected[:, 5:7] += expected[:, 3:5]
+        expected[:, 7:] += expected[:, 5:7]
         with torch.no_grad():
             for conv in (dilation1, dilation2, dilation4):
                 conv.weight.fill_(1)
