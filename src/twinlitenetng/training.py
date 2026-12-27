@@ -53,59 +53,6 @@ def update_ema(averages: tuple[Tensor, ...], sources: tuple[Tensor, ...], update
     torch._foreach_add_(averages, torch._foreach_mul(sources, weight))
 
 
-def split_parameters(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-    """Keep normalization, LayerScale and additive offsets on AdamW."""
-    muon, adamw = [], []
-    for module in model.modules():
-        for name, param in module.named_parameters(recurse=False):
-            if not param.requires_grad:
-                continue
-            # gate_scale is a learned sigmoid slope, not a residual LayerScale.
-            matrix = name == "gate_scale" or (name == "weight" and isinstance(
-                module, (nn.Linear, nn.Conv1d, nn.Conv2d)
-            ))
-            (muon if matrix else adamw).append(param)
-    return muon, adamw
-
-
-class MatrixMuon(torch.optim.Muon):
-    """Train native kernels through persistent, storage-sharing matrix views."""
-
-    def __init__(self, params, **kwargs):
-        matrices = []
-        self._aliases = []
-        for param in params:
-            if param.ndim == 2:
-                matrices.append(param)
-                continue
-            # A row is one filter.
-            # view, not reshape: never silently optimize a copy of the weights.
-            matrix = param.detach().view(param.shape[0], -1)
-            matrices.append(matrix)
-            self._aliases.append((param, matrix))
-        super().__init__(matrices, **kwargs)
-
-    def prepare_grads(self) -> None:
-        # Must precede GradScaler.step so overflow detection and unscaling see
-        # the same matrices as Muon, even for channels-last convolution grads.
-        for param, matrix in self._aliases:
-            matrix.grad = None if param.grad is None else param.grad.reshape_as(matrix)
-
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        super().zero_grad(set_to_none=set_to_none)
-        for param, _ in self._aliases:
-            if set_to_none:
-                param.grad = None
-            elif param.grad is not None:
-                param.grad.detach().zero_()
-
-
-class CompiledMuon(MatrixMuon):
-    @torch.compile(mode="max-autotune", fullgraph=True, dynamic=False)
-    def step(self, closure=None):
-        return super().step(closure)
-
-
 class TrainingObjective(nn.Module):
     def __init__(self, model: nn.Module, criterion: SegmentationLoss) -> None:
         super().__init__()

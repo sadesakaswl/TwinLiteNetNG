@@ -14,7 +14,7 @@ from tqdm import tqdm
 from .data import BDD100K, PAD_ROWS, RawBDD100K, collate_raw, prepare_cuda_batch
 from .model import SingleLiteNetPlus, TwinLiteNetPlus
 from .settings import Hyperparameters, TaskSelection, selected_tasks
-from .training import CompiledMuon, MatrixMuon, SegmentationLoss, TrainingObjective, split_parameters, update_ema
+from .training import SegmentationLoss, TrainingObjective, update_ema
 
 
 if TYPE_CHECKING:
@@ -178,8 +178,7 @@ def evaluate(
     means = totals / seen
     metrics = {}
     if loss_total is not None:
-        loss = loss_total / seen
-        metrics.update({"Validation/Loss": loss, "Validation/BDD100K_Loss": loss})
+        metrics["Validation/Loss"] = loss_total / seen
         for head, (accuracy, iou, miou) in zip(tasks, means, strict=True):
             if head == "DA":
                 metrics["Validation/DA_mIoU"] = miou
@@ -208,10 +207,8 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     checkpoint = None
     if options.resume is not None:
         checkpoint = torch.load(options.resume, map_location="cpu", weights_only=True)
-        if not {"epoch", "state_dict", "optimizers"} <= checkpoint.keys():
-            raise ValueError("--resume requires a training checkpoint with Muon and AdamW optimizer states")
-        if checkpoint.get("muon_layout", "kernel_rows_v1") != "kernel_rows_v1":
-            raise ValueError("--resume requires the kernel_rows_v1 Muon parameter layout")
+        if not {"epoch", "state_dict", "optimizer"} <= checkpoint.keys():
+            raise ValueError("--resume requires a training checkpoint with a single AdamW optimizer state")
     model = create_model(options.config, data.task, device)
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
@@ -219,33 +216,18 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     criterion = SegmentationLoss(hyp, data.task).to(device)
     objective = TrainingObjective(model, criterion)
     full_batch = min(data.batch_size, len(train_loader.dataset))
-    matrices, other_params = split_parameters(model)
-    muon_params = sum(p.numel() for p in matrices)
-    print(f"Total network parameters: {total_params:,} | Muon: {muon_params:,} ({muon_params / total_params:.1%})")
-    muon_type = CompiledMuon if options.compile else MatrixMuon
-    optimizers = {
-        "muon": muon_type(
-            matrices, lr=hyp.lr, momentum=hyp.muon_momentum, weight_decay=hyp.weight_decay,
-            adjust_lr_fn="match_rms_adamw",
-        ),
-        "adamw": torch.optim.AdamW(
-            other_params, lr=hyp.lr, betas=(hyp.momentum, 0.999), eps=hyp.eps, weight_decay=hyp.weight_decay,
-            fused=True if options.compile else None,
-        ),
-    }
+    print(f"Total network parameters: {total_params:,}")
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=hyp.lr, betas=(hyp.momentum, 0.999), eps=hyp.eps,
+        weight_decay=hyp.weight_decay, fused=True,
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     ema = ModelEMA(model, compile=options.compile) if options.ema else None
     start_epoch = 0
     if checkpoint is not None:
         start_epoch = checkpoint["epoch"]
         model.load_state_dict(checkpoint["state_dict"])
-        for name, optimizer in optimizers.items():
-            saved = checkpoint["optimizers"][name]
-            if name == "adamw":
-                # load_state_dict chooses the step tensor's device from this flag.
-                for group in saved["param_groups"]:
-                    group["fused"] = True if options.compile else None
-            optimizer.load_state_dict(saved)
+        optimizer.load_state_dict(checkpoint["optimizer"])
         if scaler.is_enabled() and checkpoint.get("scaler"):
             scaler.load_state_dict(checkpoint["scaler"])
         if ema is not None:
@@ -269,20 +251,14 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         print(f"TensorBoard: {log_dir}")
     options.save_dir.mkdir(parents=True, exist_ok=True)
 
-    # Keep one scalar address across epochs so Dynamo does not specialize on each LR.
-    muon_lr = torch.tensor(hyp.lr, device=device) if options.compile else None
-
     # The first eager backward allocates gradients outside CUDA graph storage.
     first_step = global_step
 
     for epoch in range(start_epoch, options.epochs):
         progress = epoch / max(1, options.epochs - 1)
         lr = hyp.lr * (1 + math.cos(math.pi * progress)) / 2
-        if muon_lr is not None:
-            muon_lr.fill_(lr)
-        for name, optimizer in optimizers.items():
-            for group in optimizer.param_groups:
-                group["lr"] = muon_lr if name == "muon" and muon_lr is not None else lr
+        for group in optimizer.param_groups:
+            group["lr"] = lr
         print(f"Epoch {epoch + 1}/{options.epochs} | Learning rate: {lr:g}")
         model.train()
         if monitor is not None:
@@ -296,17 +272,13 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
                 compute = objective.compiled if compiled_batch else objective
                 focal, tversky, loss = compute(images, labels)
                 scaler.scale(loss).backward()
-                if compiled_batch and (monitor is not None or data.verbose):
-                    # Keep logging values alive across the compiled optimizer calls.
+                if compiled_batch and ema is not None and (monitor is not None or data.verbose):
+                    # Keep logging values alive across the compiled EMA update.
                     focal, tversky, loss = torch.stack((focal, tversky, loss.detach())).unbind()
-                optimizers["muon"].prepare_grads()
                 if monitor is not None and monitor.sample_update:
-                    for optimizer in optimizers.values():
-                        scaler.unscale_(optimizer)
-                    # Muon may reshape non-contiguous gradients into a separate buffer.
-                    monitor.before_update(optimizers["muon"].param_groups[0]["params"], other_params)
-                for optimizer in optimizers.values():
-                    scaler.step(optimizer)
+                    scaler.unscale_(optimizer)
+                    monitor.before_update(optimizer.param_groups[0]["params"])
+                scaler.step(optimizer)
                 scaler.update()
                 if ema is not None:
                     ema.update()
@@ -315,8 +287,7 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
                     monitor.after_update(focal, tversky, loss, images.shape[0])
                 if data.verbose:
                     batches.set_postfix(focal=focal.item(), tversky=tversky.item(), loss=loss.item())
-                for optimizer in optimizers.values():
-                    optimizer.zero_grad(set_to_none=not options.compile)
+                optimizer.zero_grad(set_to_none=not options.compile)
                 del images, targets, labels, focal, tversky, loss
 
         if monitor is not None:
@@ -333,8 +304,7 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
             "state_dict": model.state_dict(),
             "ema_state_dict": ema.model.state_dict() if ema is not None else None,
             "updates": int(ema.updates) if ema is not None else None,
-            "muon_layout": "kernel_rows_v1",
-            "optimizers": {name: optimizer.state_dict() for name, optimizer in optimizers.items()},
+            "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(),
             "lr": lr,
         }, options.save_dir / "checkpoint.pth.tar")

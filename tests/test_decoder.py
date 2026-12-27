@@ -5,13 +5,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from twinlitenetng.engine import create_model
-from twinlitenetng.model import GroupRMSNorm, MuonDecoder, MuonSkipProjection, SingleLiteNetPlus, TwinLiteNetPlus
-from twinlitenetng.training import split_parameters
+from twinlitenetng.model import Decoder, GroupRMSNorm, SingleLiteNetPlus, SkipProjection, TwinLiteNetPlus
 
 
-class MuonDecoderTests(unittest.TestCase):
+class DecoderTests(unittest.TestCase):
     def test_lane_refinement_kernel_padding_groups_and_horizontal_response(self) -> None:
-        decoder = MuonDecoder((2, 2, 4, 4, 8), directional=True).eval()
+        decoder = Decoder((2, 2, 4, 4, 8), directional=True).eval()
         fine = decoder.fine
         spatial = fine.spatial
         self.assertEqual(spatial.kernel_size, (5, 3))
@@ -22,7 +21,7 @@ class MuonDecoderTests(unittest.TestCase):
         self.assertEqual(fine.norm.num_groups, 2)
         self.assertEqual(fine.norm.num_channels, 2)
 
-        drivable = MuonDecoder((2, 2, 4, 4, 8), directional=False).eval().fine.spatial
+        drivable = Decoder((2, 2, 4, 4, 8), directional=False).eval().fine.spatial
         self.assertEqual(drivable.kernel_size, (3, 3))
         self.assertEqual(drivable.padding, (1, 1))
         self.assertEqual(drivable.groups, 2)
@@ -38,7 +37,7 @@ class MuonDecoderTests(unittest.TestCase):
         torch.testing.assert_close(y[0, 1], torch.zeros_like(y[0, 1]))
 
     def test_lane_decoder_pixel_shuffle_ordering_and_odd_crop(self) -> None:
-        decoder = MuonDecoder((2, 2, 4, 4, 8), directional=True).eval()
+        decoder = Decoder((2, 2, 4, 4, 8), directional=True).eval()
         self.assertIsInstance(decoder.pixel_shuffle, nn.PixelShuffle)
         self.assertEqual(decoder.pixel_shuffle.upscale_factor, 2)
         self.assertEqual(decoder.classifier.out_features, 2 * 4)
@@ -60,7 +59,7 @@ class MuonDecoderTests(unittest.TestCase):
                     torch.testing.assert_close(output[0], expected)
 
     def test_lane_decoder_matches_linear_pixel_shuffle_not_bilinear(self) -> None:
-        decoder = MuonDecoder((2, 2, 4, 4, 8), directional=True).eval()
+        decoder = Decoder((2, 2, 4, 4, 8), directional=True).eval()
         x = torch.randn(1, 2, 2, 3)
         coarse = torch.randn(1, 2, 2, 3)
         fine = torch.randn(1, 2, 4, 5)
@@ -78,7 +77,7 @@ class MuonDecoderTests(unittest.TestCase):
                     torch.testing.assert_close(output, expected)
 
     def test_drivable_decoder_path_remains_bilinear(self) -> None:
-        decoder = MuonDecoder((2, 2, 4, 4, 8), directional=False).eval()
+        decoder = Decoder((2, 2, 4, 4, 8), directional=False).eval()
         self.assertEqual(decoder.classifier.out_features, 2)
         self.assertFalse(any(isinstance(module, nn.PixelShuffle) for module in decoder.modules()))
 
@@ -117,9 +116,9 @@ class MuonDecoderTests(unittest.TestCase):
                         self.assertTrue(torch.isfinite(logits).all())
 
 
-class MuonFusionTests(unittest.TestCase):
+class FusionTests(unittest.TestCase):
     def test_only_coarse_stage_uses_learned_linear_fusion(self) -> None:
-        decoder = MuonDecoder((2, 2, 4, 4, 8)).eval()
+        decoder = Decoder((2, 2, 4, 4, 8)).eval()
         coarse, fine = decoder.coarse, decoder.fine
         self.assertEqual(set(dict(coarse.named_parameters(recurse=False))), set())
         self.assertEqual(set(dict(fine.named_parameters(recurse=False))), {"gate_scale", "gate_bias"})
@@ -149,7 +148,7 @@ class MuonFusionTests(unittest.TestCase):
             torch.testing.assert_close(coarse(x, skip), expected)
 
 
-class MuonHeadTests(unittest.TestCase):
+class HeadTests(unittest.TestCase):
     def test_single_head_routing(self) -> None:
         device = torch.device("cpu")
         twin = create_model("nano", "both", device)
@@ -164,24 +163,11 @@ class MuonHeadTests(unittest.TestCase):
                 self.assertEqual(single.decoder.fine.spatial.kernel_size, kernel)
                 self.assertEqual(twin_head.fine.spatial.kernel_size, kernel)
 
-    def test_muon_parameter_routing(self) -> None:
+    def test_classifier_and_pixel_shuffle_by_task(self) -> None:
         device = torch.device("cpu")
         for task in ("DA", "LL", "both"):
             with self.subTest(task=task):
                 model = create_model("nano", task, device)
-                muon_params, adamw_params = split_parameters(model)
-                self.assertIsInstance(muon_params, list)
-                self.assertIsInstance(adamw_params, list)
-                muon_ids = {id(p) for p in muon_params}
-                adamw_ids = {id(p) for p in adamw_params}
-                self.assertEqual(len(muon_ids), len(muon_params))
-                self.assertEqual(len(adamw_ids), len(adamw_params))
-                self.assertFalse(muon_ids & adamw_ids)
-                for name, param in model.named_parameters():
-                    expected_ids = muon_ids if param.ndim >= 2 or name.endswith(".gate_scale") else adamw_ids
-                    self.assertIn(id(param), expected_ids, name)
-                self.assertEqual(muon_ids | adamw_ids, {id(p) for p in model.parameters()})
-
                 heads = (model.decoder_da, model.decoder_ll) if task == "both" else (model.decoder,)
                 for head in heads:
                     self.assertIsInstance(head.classifier, nn.Linear)
@@ -228,11 +214,6 @@ class SkipProjectionTests(unittest.TestCase):
         self.assertEqual(
             skip.coarse.weight.shape, (model.channels[0], model.channels[3] + 3),
         )
-
-        muon, _ = split_parameters(model)
-        muon_ids = {id(param) for param in muon}
-        for name in ("fine_da", "fine_ll", "coarse"):
-            self.assertIn(id(getattr(skip, name).weight), muon_ids, name)
 
     def test_dual_head_routes_same_encoder_fine_to_each_task_and_shares_coarse(self) -> None:
         model = TwinLiteNetPlus("nano").eval()
@@ -351,7 +332,7 @@ class SkipProjectionTests(unittest.TestCase):
                     self.assertGreater(param.grad.abs().sum().item(), 0, name)
 
     def test_skip_projection_legacy_forward_and_task_validation(self) -> None:
-        skip = MuonSkipProjection((4, 8, 16, 32, 64))
+        skip = SkipProjection((4, 8, 16, 32, 64))
         self.assertEqual(set(dict(skip.named_children())), {"fine", "coarse"})
         fine = torch.randn(1, 8, 4, 6)
         coarse = torch.randn(1, 35, 2, 3)
@@ -361,10 +342,10 @@ class SkipProjectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             skip.project_fine(fine, "da")
 
-        dual = MuonSkipProjection((4, 8, 16, 32, 64), fine_tasks=("da", "ll"))
+        dual = SkipProjection((4, 8, 16, 32, 64), fine_tasks=("da", "ll"))
         with self.assertRaises(ValueError):
             dual(fine, coarse)
         with self.assertRaises(ValueError):
             dual.project_fine(fine, "missing")
         with self.assertRaises(ValueError):
-            MuonSkipProjection((4, 8, 16, 32, 64), fine_tasks=("da", "da"))
+            SkipProjection((4, 8, 16, 32, 64), fine_tasks=("da", "da"))

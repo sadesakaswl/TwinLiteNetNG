@@ -16,11 +16,10 @@ from twinlitenetng.model import (
     TwinLiteNetPlus,
 )
 from twinlitenetng.settings import MODEL_CONFIGS
-from twinlitenetng.training import split_parameters
 
 
-class MuonEncoderTests(unittest.TestCase):
-    def test_all_sizes_use_muon_encoder_downsamplers_and_fusions(self) -> None:
+class EncoderTests(unittest.TestCase):
+    def test_all_sizes_use_encoder_downsamplers_and_fusions(self) -> None:
         for config in MODEL_CONFIGS:
             with self.subTest(config=config):
                 encoder = Encoder(config)
@@ -147,14 +146,10 @@ class MuonEncoderTests(unittest.TestCase):
                 torch.testing.assert_close(output, expected)
                 self.assertEqual(output.shape, x.shape)
 
-    def test_dual_head_muon_nano_parameter_budget(self) -> None:
+    def test_dual_head_nano_parameter_budget(self) -> None:
         model = TwinLiteNetPlus("nano")
         total = sum(param.numel() for param in model.parameters())
-        from twinlitenetng.training import split_parameters
-
-        muon = sum(param.numel() for param in split_parameters(model)[0])
         self.assertLessEqual(total, 34_580)
-        self.assertGreaterEqual(muon / total, 0.96)
 
     def test_learned_skip_and_both_head_shapes(self) -> None:
         old_threads = torch.get_num_threads()
@@ -204,21 +199,17 @@ class HybridNormTests(unittest.TestCase):
         large = (x * 1000).half()
         torch.testing.assert_close(norm.half()(large), norm.float()(large.float()).half())
 
-    def test_muon_normalization_and_optimizer_assignment(self):
+    def test_encoder_and_decoder_normalization(self):
         for size in ("nano", "small", "medium", "large"):
             with self.subTest(size=size):
                 model = TwinLiteNetPlus(size)
                 self.assertIsInstance(model.encoder.level1.bn, PixelRMSNorm)
                 self.assertIsInstance(model.caam.conv_out[1], PixelRMSNorm)
                 self.assertFalse(any(isinstance(m, nn.BatchNorm2d) for m in model.modules()))
-                adamw = set(split_parameters(model)[1])
                 for decoder in (model.decoder_da, model.decoder_ll):
                     for block in (decoder.fine, decoder.coarse):
                         self.assertIsInstance(block.norm, GroupRMSNorm)
                         self.assertEqual(block.norm.num_groups, 2)
-                for module in model.modules():
-                    if isinstance(module, (nn.RMSNorm, GroupRMSNorm, nn.LayerNorm)):
-                        self.assertTrue(set(module.parameters()) <= adamw)
 
     @torch.no_grad()
     def test_training_output_is_independent_of_batch_companions(self):

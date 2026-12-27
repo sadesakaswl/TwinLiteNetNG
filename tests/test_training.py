@@ -6,29 +6,9 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import torch
-from torch import nn
 from torchvision.io import write_jpeg, write_png
 
 from twinlitenetng.cli import build_parser, main
-from twinlitenetng.training import MatrixMuon
-
-
-class MatrixMuonTests(unittest.TestCase):
-    def test_strided_gradient_matches_native_matrix_step(self):
-        kernel = nn.Parameter(torch.randn(4, 3, 3, 3))
-        reference = nn.Parameter(kernel.detach().flatten(1).clone())
-        optimizer = MatrixMuon([kernel])
-        native = torch.optim.Muon([reference])
-        for _ in range(2):
-            kernel.grad = torch.randn_like(kernel, memory_format=torch.channels_last)
-            reference.grad = kernel.grad.flatten(1).clone()
-            optimizer.prepare_grads()
-            optimizer.step()
-            native.step()
-            torch.testing.assert_close(kernel.flatten(1), reference)
-            optimizer.zero_grad()
-            self.assertIsNone(kernel.grad)
-            self.assertIsNone(optimizer.param_groups[0]["params"][0].grad)
 
 
 class TensorBoardTests(unittest.TestCase):
@@ -97,7 +77,7 @@ class TensorBoardTests(unittest.TestCase):
             self.assert_events(EventAccumulator(str(logs)).Reload(), [2, 4, 6], [2, 6])
 
     def assert_events(self, events, train_steps: list[int], val_steps: list[int]) -> None:
-        for tag in ("train/loss_mean", "train/loss_std", "optim/muon/grad_norm", "optim/adamw/grad_norm"):
+        for tag in ("train/loss_mean", "train/loss_std", "optim/adamw/grad_norm"):
             with self.subTest(tag=tag):
                 scalars = events.Scalars(tag)
                 self.assertEqual([event.step for event in scalars], train_steps)
@@ -106,8 +86,7 @@ class TensorBoardTests(unittest.TestCase):
         loss = events.Scalars("Validation/Loss")
         self.assertEqual([event.step for event in loss], val_steps)
         self.assertTrue(all(math.isfinite(event.value) and event.value >= 0 for event in loss))
-        self.assertEqual([event.value for event in loss],
-                         [event.value for event in events.Scalars("Validation/BDD100K_Loss")])
+        self.assertNotIn("Validation/BDD100K_Loss", events.Tags()["scalars"])
 
         scores = events.Scalars("Validation/DA_mIoU")
         self.assertEqual([event.step for event in scores], val_steps)

@@ -204,7 +204,7 @@ class SwiGLU(nn.Module):
 
 
 class SpatialChannelMixer(nn.Module):
-    """Mix nearby pixels with AdamW and channels with three Muon matrices."""
+    """Mix nearby pixels and project channels with three matrices."""
 
     def __init__(
         self, channels: int, *, dilations: tuple[int, int, int] = (1, 2, 4),
@@ -277,7 +277,7 @@ class Encoder(nn.Module):
         return self.b3(torch.cat([first, x], 1)), fine, coarse
 
 
-class MuonSkipProjection(nn.Module):
+class SkipProjection(nn.Module):
     """Compress learned encoder taps per pixel with a shared coarse projection.
 
     Dual-task models pass ``fine_tasks`` to create one fine projection per task;
@@ -344,7 +344,7 @@ class GroupRMSNorm(nn.Module):
         return y.to(x.dtype)
 
 
-class MuonUpBlock(nn.Module):
+class UpBlock(nn.Module):
     def __init__(
         self, in_channels: int, out_channels: int, kernel: tuple[int, int], *, linear_fusion: bool = False,
     ) -> None:
@@ -379,14 +379,14 @@ class MuonUpBlock(nn.Module):
         return x + gate.to(x.dtype) * skip
 
 
-class MuonDecoder(nn.Module):
+class Decoder(nn.Module):
     def __init__(self, channels: tuple[int, int, int, int, int], *, directional: bool = False) -> None:
         super().__init__()
         fine_width = min(channels[0], 8)
         self.directional = directional
-        self.coarse = MuonUpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
+        self.coarse = UpBlock(channels[1], channels[0], (3, 3), linear_fusion=True)
         # Give the lane head a vertical bias plus horizontal neighbors in one pass.
-        self.fine = MuonUpBlock(channels[0], fine_width, (5, 3) if directional else (3, 3))
+        self.fine = UpBlock(channels[0], fine_width, (5, 3) if directional else (3, 3))
         if directional:
             # Predict four subpixel offsets per class for learned 2x upsampling.
             self.classifier = nn.Linear(fine_width, 2 * 4)
@@ -412,7 +412,7 @@ class _LiteNetBase(nn.Module):
         self.encoder = Encoder(config)
         self.caam = CAAM(width, width, (2, 4))
         self.conv_caam = LinearCAAMProjection(width, self.channels[1])
-        self.skip_projection = MuonSkipProjection(self.channels, fine_tasks=fine_tasks)
+        self.skip_projection = SkipProjection(self.channels, fine_tasks=fine_tasks)
 
     def _encoder_features(self, input: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         encoded, fine, coarse = self.encoder(input)
@@ -428,7 +428,7 @@ class _LiteNetBase(nn.Module):
 class SingleLiteNetPlus(_LiteNetBase):
     def __init__(self, config: str = "nano", *, directional: bool = False) -> None:
         super().__init__(config)
-        self.decoder = MuonDecoder(self.channels, directional=directional)
+        self.decoder = Decoder(self.channels, directional=directional)
 
     def forward(self, input: Tensor) -> Tensor:
         features, fine, coarse = self._features(input)
@@ -438,8 +438,8 @@ class SingleLiteNetPlus(_LiteNetBase):
 class TwinLiteNetPlus(_LiteNetBase):
     def __init__(self, config: str = "nano") -> None:
         super().__init__(config, fine_tasks=("da", "ll"))
-        self.decoder_da = MuonDecoder(self.channels)
-        self.decoder_ll = MuonDecoder(self.channels, directional=True)
+        self.decoder_da = Decoder(self.channels)
+        self.decoder_ll = Decoder(self.channels, directional=True)
 
     def forward(self, input: Tensor) -> tuple[Tensor, Tensor]:
         features, fine, coarse = self._encoder_features(input)

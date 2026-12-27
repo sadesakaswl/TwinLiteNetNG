@@ -23,7 +23,7 @@ class TrainingMonitor:
         self._heads = selected_tasks(task)
         self._losses = torch.empty((interval, 3), dtype=torch.float32, device=device)
         self._batch_sizes: list[int] = []
-        self._samples: dict[str, tuple[list[Tensor], list[Tensor], Tensor, Tensor]] = {}
+        self._sample: tuple[list[Tensor], list[Tensor], Tensor, Tensor] | None = None
         self._epoch = 0
         self._lr = 0.0
         self._started = perf_counter()
@@ -43,11 +43,10 @@ class TrainingMonitor:
         return (self.step + 1) % self._interval == 0
 
     @torch.no_grad()
-    def before_update(self, muon_params: list[Tensor], adamw_params: list[Tensor]) -> None:
-        for name, params in (("muon", muon_params), ("adamw", adamw_params)):
-            grads = [param.grad for param in params if param.grad is not None]
-            nonfinite = sum((~grad.isfinite()).sum() for grad in grads) if grads else self._losses.new_zeros(())
-            self._samples[name] = (params, [param.clone() for param in params], self._l2(grads), nonfinite)
+    def before_update(self, params: list[Tensor]) -> None:
+        grads = [param.grad for param in params if param.grad is not None]
+        nonfinite = sum((~grad.isfinite()).sum() for grad in grads) if grads else self._losses.new_zeros(())
+        self._sample = (params, [param.clone() for param in params], self._l2(grads), nonfinite)
 
     @torch.no_grad()
     def after_update(self, focal: Tensor, tversky: Tensor, loss: Tensor, batch_size: int) -> None:
@@ -64,12 +63,13 @@ class TrainingMonitor:
         if count == 0:
             return
 
-        sampled = {}
-        for name, (params, before, grad_norm, nonfinite) in self._samples.items():
+        stats = None
+        if self._sample is not None:
+            params, before, grad_norm, nonfinite = self._sample
             weight_norm = self._l2(before)
             update_norm = self._l2(param - old for param, old in zip(params, before, strict=True))
-            sampled[name] = torch.stack((grad_norm, nonfinite, weight_norm, update_norm))
-        self._samples.clear()
+            stats = torch.stack((grad_norm, nonfinite, weight_norm, update_norm))
+            self._sample = None
 
         losses = self._losses[:count].cpu().double()
         elapsed = max(perf_counter() - self._started, 1e-12)
@@ -87,9 +87,9 @@ class TrainingMonitor:
             scalars[f"train/{name}_mean"] = mean
             scalars[f"train/{name}_std"] = std
             scalars[f"train/{name}_cv"] = std / max(abs(mean), 1e-12)
-        for name, stats in sampled.items():
+        if stats is not None:
             grad_norm, nonfinite, weight_norm, update_norm = stats.tolist()
-            prefix = f"optim/{name}"
+            prefix = "optim/adamw"
             scalars[f"{prefix}/grad_norm"] = grad_norm
             scalars[f"{prefix}/grad_nonfinite"] = nonfinite
             scalars[f"{prefix}/weight_norm"] = weight_norm

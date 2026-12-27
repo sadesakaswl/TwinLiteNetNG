@@ -68,9 +68,9 @@ class GPUDataTests(unittest.TestCase):
         events = EventAccumulator(str(output / "events")).Reload()
         self.assertEqual([e.step for e in events.Scalars("train/loss_mean")], [2, 4, 5, 6, 8, 10, 12, 14, 15])
         self.assertGreater(events.Scalars("train/vram_reserved_mib")[-1].value, 0)
-        self.assertEqual([e.step for e in events.Scalars("optim/muon/grad_norm")], list(range(2, 16, 2)))
-        for name in ("muon", "adamw"):
-            self.assertTrue(state["optimizers"][name]["state"])
+        self.assertEqual([e.step for e in events.Scalars("optim/adamw/grad_norm")], list(range(2, 16, 2)))
+        self.assertTrue(state["optimizer"]["state"])
+        self.assertTrue(state["optimizer"]["param_groups"][0]["fused"])
         self.assertTrue(all(torch.isfinite(value).all() for value in state["state_dict"].values()))
 
     def setUp(self) -> None:
@@ -157,13 +157,11 @@ class GPUDataTests(unittest.TestCase):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
         events = EventAccumulator(str(output / "events")).Reload()
-        for tag in ("Validation/Loss", "Validation/BDD100K_Loss", "Validation/DA_mIoU",
+        for tag in ("Validation/Loss", "Validation/DA_mIoU",
                     "Validation/LL_IoU", "Validation/LL_Accuracy"):
             scalars = events.Scalars(tag)
             self.assertEqual([event.step for event in scalars], [1])
             self.assertTrue(torch.isfinite(torch.tensor(scalars[0].value)))
-        self.assertEqual(events.Scalars("Validation/Loss")[0].value,
-                         events.Scalars("Validation/BDD100K_Loss")[0].value)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
     def test_pinned_batches_prepare_on_cuda(self) -> None:

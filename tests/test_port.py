@@ -1,7 +1,6 @@
 import io
 import tempfile
 import unittest
-from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -16,7 +15,6 @@ from twinlitenetng.engine import load_model, segmentation_metrics
 from twinlitenetng.inference import infer, overlay, photo_paths
 from twinlitenetng.model import SingleLiteNetPlus, TwinLiteNetPlus
 from twinlitenetng.settings import MODEL_CONFIGS, Hyperparameters
-from twinlitenetng.training import MatrixMuon, split_parameters
 
 
 class BothForeground(nn.Module):
@@ -47,9 +45,9 @@ class PortTests(unittest.TestCase):
             with self.subTest(size=size):
                 self.assertEqual(parser.parse_args(["train", "--config", size]).config, size)
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    parser.parse_args(["train", "--config", f"muon-{size}"])
+                    parser.parse_args(["train", "--config", f"invalid-{size}"])
                 with self.assertRaises(KeyError):
-                    TwinLiteNetPlus(f"muon-{size}")
+                    TwinLiteNetPlus(f"invalid-{size}")
 
     def test_dataloader_worker_defaults_and_override(self) -> None:
         for cpu_count, expected in ((8, 8), (None, 1)):
@@ -59,7 +57,7 @@ class PortTests(unittest.TestCase):
                     self.assertEqual(parser.parse_args(argv).num_workers, expected)
                     self.assertEqual(parser.parse_args([*argv, "--num-workers", "0"]).num_workers, 0)
 
-    def test_default_muon_forward_and_optimizer_step(self) -> None:
+    def test_default_forward_and_fused_adamw_step_on_cpu(self) -> None:
         old_threads = torch.get_num_threads()
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, old_threads)
@@ -68,20 +66,7 @@ class PortTests(unittest.TestCase):
                 torch.random.default_generator.manual_seed(0)
                 image = torch.randn(2, 3, 64, 96)
                 model = model_type()
-                muon_params, adamw_params = split_parameters(model)
-                muon = MatrixMuon(muon_params, weight_decay=0, adjust_lr_fn="match_rms_adamw")
-                adamw = torch.optim.AdamW(adamw_params, weight_decay=0)
-                self.assertIsInstance(muon, torch.optim.Muon)
-                matrices = [p for group in muon.param_groups for p in group["params"]]
-                self.assertEqual(len(matrices), len(muon_params))
-                views = {p.data_ptr(): p for p in matrices}
-                for param in muon_params:
-                    self.assertIn(param.data_ptr(), views)
-                    matrix = views[param.data_ptr()]
-                    self.assertEqual(matrix.ndim, 2)
-                    self.assertEqual(matrix.numel(), param.numel())
-                    if param.ndim == 2:
-                        self.assertIs(matrix, param)
+                optimizer = torch.optim.AdamW(model.parameters(), fused=True)
                 output = model(image)
                 if head_count == 1:
                     self.assertIsInstance(output, Tensor)
@@ -104,31 +89,19 @@ class PortTests(unittest.TestCase):
                                  "coarse.spatial.weight", "fine.spatial.weight", "fine.gate_scale"):
                         path = f"{decoder}.{name}"
                         tracked_weights[path] = model.get_parameter(path)
-                before_muon = {name: p.detach().clone() for name, p in tracked_weights.items()}
-                before_adamw = [p.detach().clone() for p in adamw_params]
+                before = {name: p.detach().clone() for name, p in tracked_weights.items()}
 
                 sum(logits.square().mean() for logits in outputs).backward()
-                muon.prepare_grads()
-                for name, param in tracked_weights.items():
-                    matrix = views[param.data_ptr()]
-                    self.assertIsNotNone(param.grad, name)
-                    torch.testing.assert_close(matrix.grad, param.grad.reshape_as(matrix), msg=name)
-                muon.step()
-                adamw.step()
+                optimizer.step()
 
-                for name, param in tracked_weights.items():
-                    matrix = views[param.data_ptr()]
-                    self.assertIn("momentum_buffer", muon.state.get(matrix, {}), name)
+                self.assertEqual(set(optimizer.state), set(model.parameters()))
+                for name, param in model.named_parameters():
+                    self.assertIsNotNone(param.grad, name)
                     self.assertTrue(torch.isfinite(param).all(), name)
-                    self.assertFalse(torch.equal(before_muon[name], param), name)
-                self.assertTrue(all(torch.isfinite(p).all() for p in adamw_params))
-                self.assertTrue(any(
-                    "exp_avg" in adamw.state.get(new, {}) and not torch.equal(old, new)
-                    for old, new in zip(before_adamw, adamw_params, strict=True)
-                ))
-                muon.zero_grad(set_to_none=True)
-                self.assertTrue(all(p.grad is None for p in matrices))
-                self.assertTrue(all(p.grad is None for p in muon_params))
+                for name, param in tracked_weights.items():
+                    self.assertFalse(torch.equal(before[name], param), name)
+                optimizer.zero_grad(set_to_none=True)
+                self.assertTrue(all(p.grad is None for p in model.parameters()))
 
     def test_letterbox_and_overlay_with_asymmetric_padding(self) -> None:
         image = torch.zeros(3, 5, 9, dtype=torch.uint8)
@@ -182,29 +155,17 @@ class PortTests(unittest.TestCase):
             _, _, (target,) = BDD100K(root, "val", "LL", Hyperparameters())[0]
             torch.testing.assert_close(target[1].bool(), mask[0].bool())
 
-    def test_resume_rejects_adamw_only_checkpoint(self) -> None:
-        model = TwinLiteNetPlus("nano")
-        optimizer = torch.optim.AdamW(model.parameters())
+    def test_resume_rejects_legacy_hybrid_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "adamw_only.pth.tar"
-            torch.save({"epoch": 1, "state_dict": model.state_dict(), "optimizer": optimizer.state_dict()}, path)
+            path = Path(temp) / "hybrid.pth.tar"
+            torch.save({"epoch": 1, "state_dict": TwinLiteNetPlus("nano").state_dict(),
+                        "optimizers": {"muon": {}, "adamw": {}}, "muon_layout": "kernel_rows_v1"}, path)
             stderr = io.StringIO()
             with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
                 main(["train", "--no-tensorboard", "--device", "cpu", "--config", "nano",
                       "--data-root", temp, "--resume", str(path)])
             self.assertEqual(error.exception.code, 1)
-            self.assertIn("--resume requires a training checkpoint with Muon and AdamW optimizer states", stderr.getvalue())
-
-    def test_resume_rejects_incompatible_muon_layout(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "incompatible.pth.tar"
-            torch.save({"epoch": 1, "state_dict": {}, "optimizers": {}, "muon_layout": "wrong"}, path)
-            stderr = io.StringIO()
-            with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
-                main(["train", "--no-tensorboard", "--device", "cpu", "--config", "nano",
-                      "--data-root", temp, "--resume", str(path)])
-            self.assertEqual(error.exception.code, 1)
-            self.assertIn("--resume requires the kernel_rows_v1 Muon parameter layout", stderr.getvalue())
+            self.assertIn("--resume requires a training checkpoint with a single AdamW optimizer state", stderr.getvalue())
 
     def test_training_evaluation_and_inference_on_cpu(self) -> None:
         old_threads = torch.get_num_threads()
@@ -252,7 +213,7 @@ class PortTests(unittest.TestCase):
             checkpoint_path = model_dir / "checkpoint.pth.tar"
             self.assertEqual(torch.load(checkpoint_path, weights_only=True)["lr"], 0.0005)
             resume_hyp = root / "resume-hyp.toml"
-            resume_hyp.write_text(hyp.read_text() + "\nmuon_momentum = 0.8\n")
+            resume_hyp.write_text(hyp.read_text() + "\nmomentum = 0.8\n")
             with redirect_stdout(io.StringIO()) as output:
                 main(["train", "--no-tensorboard", *common, "--config", "nano", "--max-epochs", "3", "--ema",
                       "--save-dir", str(model_dir), "--resume", str(checkpoint_path), "--hyp", str(resume_hyp)])
@@ -260,24 +221,18 @@ class PortTests(unittest.TestCase):
             checkpoint = torch.load(checkpoint_path, weights_only=True)
             self.assertEqual(checkpoint["epoch"], 3)
             self.assertEqual(checkpoint["lr"], 0.0)
-            for optimizer in checkpoint["optimizers"].values():
-                self.assertEqual(optimizer["param_groups"][0]["lr"], checkpoint["lr"])
             self.assertEqual(checkpoint["updates"], 3)
-            self.assertEqual(checkpoint["muon_layout"], "kernel_rows_v1")
-            self.assertEqual(checkpoint["optimizers"].keys(), {"muon", "adamw"})
-            self.assertEqual(checkpoint["optimizers"]["muon"]["param_groups"][0]["momentum"], 0.95)
-            self.assertEqual(checkpoint["optimizers"]["adamw"]["param_groups"][0]["betas"][0], 0.9)
-            muon_state = checkpoint["optimizers"]["muon"]["state"].values()
-            self.assertTrue(muon_state)
-            self.assertTrue(all(state["momentum_buffer"].ndim == 2 for state in muon_state))
-            adamw_state = checkpoint["optimizers"]["adamw"]["state"].values()
-            self.assertTrue(adamw_state)
-            self.assertTrue(all(state["step"].item() == 3 for state in adamw_state))
+            self.assertNotIn("optimizers", checkpoint)
+            optimizer = checkpoint["optimizer"]
+            group, = optimizer["param_groups"]
+            self.assertIs(group["fused"], True)
+            self.assertEqual(group["lr"], checkpoint["lr"])
+            self.assertEqual(group["betas"][0], 0.9)
             model = load_model("nano", "both", checkpoint_path, torch.device("cpu"), False)
-            muon_params, adamw_params = split_parameters(model)
-            self.assertEqual(len(muon_state), len(muon_params))
-            self.assertEqual(
-                Counter(state["exp_avg"].shape for state in adamw_state),
-                Counter(p.shape for p in adamw_params),
-            )
+            self.assertCountEqual(group["params"], optimizer["state"].keys())
+            for key, param in zip(group["params"], model.parameters(), strict=True):
+                state = optimizer["state"][key]
+                self.assertEqual(state["step"].item(), 3)
+                self.assertEqual(state["exp_avg"].shape, param.shape)
+                self.assertEqual(state["exp_avg_sq"].shape, param.shape)
             torch.testing.assert_close(model.state_dict(), checkpoint["ema_state_dict"])
