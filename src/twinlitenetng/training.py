@@ -41,7 +41,8 @@ class SegmentationLoss(nn.Module):
         return torch.stack(focal_losses).sum(), torch.stack(tversky_losses).sum()
 
 
-@torch.compile(mode="max-autotune", fullgraph=True, dynamic=False)
+# EMA mutates persistent input buffers, which CUDA Graph replay cannot capture here.
+@torch.compile(mode="max-autotune-no-cudagraphs", fullgraph=True, dynamic=False)
 def update_ema(averages: tuple[Tensor, ...], sources: tuple[Tensor, ...], updates: Tensor) -> None:
     """Update persistent EMA buffers without specializing on the step number."""
     updates.add_(1)
@@ -63,9 +64,12 @@ class TrainingObjective(nn.Module):
     def compiled(self, images, targets):
         return self(images, targets)
 
-    def forward(self, images: Tensor, targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor, Tensor]:
-        output = self.model(images.float() / 255.0)
+    def forward(self, images: Tensor, targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor]:
+        # Keep the loss reductions and backward outside autocast, including on eager tail batches.
+        with torch.autocast("cuda", dtype=torch.float16, enabled=images.is_cuda):
+            output = self.model(images.float() / 255.0)
         heads = (output,) if isinstance(output, Tensor) else output
         focal, tversky = self.criterion(heads, targets)
         # Only the total participates in AOTAutograd's compiled backward.
-        return focal.detach(), tversky.detach(), focal + tversky
+        loss = focal + tversky
+        return loss, torch.stack((loss.detach(), focal.detach(), tversky.detach()))

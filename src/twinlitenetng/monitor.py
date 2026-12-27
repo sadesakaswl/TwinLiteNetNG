@@ -49,9 +49,8 @@ class TrainingMonitor:
         self._sample = (params, [param.clone() for param in params], self._l2(grads), nonfinite)
 
     @torch.no_grad()
-    def after_update(self, focal: Tensor, tversky: Tensor, loss: Tensor, batch_size: int) -> None:
-        # Keep only detached scalar values for this logging window.
-        torch.stack((loss.detach(), focal.detach(), tversky.detach()), out=self._losses[len(self._batch_sizes)])
+    def after_update(self, losses: Tensor, batch_size: int) -> None:
+        self._losses[len(self._batch_sizes)].copy_(losses)
         self._batch_sizes.append(batch_size)
         self.step += 1
         if self.step % self._interval == 0:

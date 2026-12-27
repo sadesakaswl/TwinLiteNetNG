@@ -58,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="override the automatic TensorBoard directory under runs/")
     logging.add_argument("--no-tensorboard", dest="tensorboard", action="store_false",
                          help="disable TensorBoard logging")
-    training.add_argument("--log-interval", type=positive_int, default=100, help="training steps per TensorBoard window (default: 100)")
+    training.add_argument("--log-interval", type=positive_int, default=100, help="training steps per TensorBoard window and verbose loss update (default: 100)")
     inference.add_argument("--source", required=True, help="photo, directory, or quoted glob")
     inference.add_argument("--img-size", type=positive_int, default=640, help="resize the longest side before padding (default: 640)")
     inference.add_argument("--save-dir", type=Path, default=Path("inference/output"))

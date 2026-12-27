@@ -69,8 +69,9 @@ class CUDABatches(DataLoader):
         self.hyp, self.training = dataset.hyp, dataset.training
 
     def __iter__(self):
+        full_batch = min(self.batch_size, len(self.dataset))
         for batch in super().__iter__():
-            yield prepare_cuda_batch(batch, self.device, self.hyp, self.training)
+            yield prepare_cuda_batch(batch, self.device, self.hyp, self.training, full_batch=full_batch)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,10 +148,29 @@ def segmentation_metrics(prediction: Tensor, target: Tensor, balanced: bool) -> 
     return torch.stack((accuracy, iou[1], iou.mean()))
 
 
+def _validation_batch(
+    model: nn.Module, images: Tensor, labels: tuple[Tensor, ...], task: TaskSelection,
+    criterion: SegmentationLoss | None,
+) -> tuple[tuple[Tensor, ...], Tensor, Tensor | None]:
+    predictions = as_heads(model(prepare_input(images, model)))
+    loss = None
+    if criterion is not None:
+        focal, tversky = criterion(predictions, labels)
+        loss = focal + tversky
+    metrics = []
+    for head, prediction, target in zip(selected_tasks(task), predictions, labels, strict=True):
+        predicted = prediction[:, :, PAD_ROWS:-PAD_ROWS].argmax(dim=1)
+        metrics.append(segmentation_metrics(predicted, target.argmax(dim=1), balanced=head == "LL" or task != "both"))
+    return predictions, torch.stack(metrics), loss
+
+
+_compiled_validation_batch = torch.compile(_validation_batch, mode="max-autotune", fullgraph=True, dynamic=False)
+
+
 @torch.inference_mode()
 def evaluate(
     model: nn.Module, loader: DataLoader, task: TaskSelection, verbose: bool, *,
-    monitor: TrainingMonitor | None = None, criterion: SegmentationLoss | None = None,
+    monitor: TrainingMonitor | None = None, criterion: SegmentationLoss | None = None, compile: bool = False,
 ) -> dict[str, Tensor]:
     model.eval()
     tasks = selected_tasks(task)
@@ -160,20 +180,17 @@ def evaluate(
     loss_total = totals.new_zeros(()) if monitor is not None else None
     seen = 0
     for _, images, targets in tqdm(loader, disable=not verbose, desc="Evaluating BDD100K"):
-        predictions = as_heads(model(prepare_input(images, model)))
         count = images.shape[0]
         labels = tuple(target.to(device, non_blocking=True) for target in targets)
+        compute = _compiled_validation_batch if compile and count == loader.batch_size else _validation_batch
+        predictions, batch_metrics, loss = compute(model, images, labels, task, criterion if monitor is not None else None)
+        totals.add_(batch_metrics, alpha=count)
         if loss_total is not None:
-            assert monitor is not None and criterion is not None
-            focal, tversky = criterion(predictions, labels)
-            loss_total.add_(focal + tversky, alpha=count)
+            assert monitor is not None and loss is not None
+            loss_total.add_(loss, alpha=count)
             if seen == 0:
                 monitor.images(images, predictions, labels)
-        for i, (head, prediction, target) in enumerate(zip(tasks, predictions, labels, strict=True)):
-            predicted = prediction[:, :, PAD_ROWS:-PAD_ROWS].argmax(dim=1)
-            actual = target.argmax(dim=1)
-            metrics = segmentation_metrics(predicted, actual, balanced=head == "LL" or task != "both")
-            totals[i] += count * metrics
+        del predictions, batch_metrics, loss
         seen += count
     means = totals / seen
     metrics = {}
@@ -264,17 +281,20 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         if monitor is not None:
             monitor.start_epoch(epoch + 1, lr)
         with tqdm(train_loader, disable=not data.verbose, desc="Training") as batches:
-            for _, images, targets in batches:
+            for batch_index, (_, images, targets) in enumerate(batches, start=1):
                 images = images.to(device, non_blocking=True)
                 labels = tuple(target.to(device, non_blocking=True) for target in targets)
                 # Avoid specializing a second graph for the short final batch.
                 compiled_batch = options.compile and global_step > first_step and images.shape[0] == full_batch
                 compute = objective.compiled if compiled_batch else objective
-                focal, tversky, loss = compute(images, labels)
+                loss, losses = compute(images, labels)
                 scaler.scale(loss).backward()
-                if compiled_batch and ema is not None and (monitor is not None or data.verbose):
+                show_loss = data.verbose and (
+                    (global_step + 1) % options.log_interval == 0 or batch_index == len(train_loader)
+                )
+                if compiled_batch and ema is not None and (monitor is not None or show_loss):
                     # Keep logging values alive across the compiled EMA update.
-                    focal, tversky, loss = torch.stack((focal, tversky, loss.detach())).unbind()
+                    losses = losses.clone()
                 if monitor is not None and monitor.sample_update:
                     scaler.unscale_(optimizer)
                     monitor.before_update(optimizer.param_groups[0]["params"])
@@ -284,16 +304,18 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
                     ema.update()
                 global_step += 1
                 if monitor is not None:
-                    monitor.after_update(focal, tversky, loss, images.shape[0])
-                if data.verbose:
-                    batches.set_postfix(focal=focal.item(), tversky=tversky.item(), loss=loss.item())
+                    monitor.after_update(losses, images.shape[0])
+                if show_loss:
+                    total, focal, tversky = losses.tolist()
+                    batches.set_postfix(focal=focal, tversky=tversky, loss=total)
                 optimizer.zero_grad(set_to_none=not options.compile)
-                del images, targets, labels, focal, tversky, loss
+                del images, targets, labels, losses, loss
 
         if monitor is not None:
             monitor.end_epoch()
         export_model = ema.model if ema is not None else model
-        validation = evaluate(export_model, val_loader, data.task, data.verbose, monitor=monitor, criterion=criterion)
+        validation = evaluate(export_model, val_loader, data.task, data.verbose, monitor=monitor,
+                              criterion=criterion, compile=options.compile)
         if monitor is not None:
             monitor.validation(validation)
         torch.save(export_model.state_dict(), options.save_dir / f"model_{epoch}.pth")

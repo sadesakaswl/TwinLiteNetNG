@@ -94,6 +94,9 @@ class CAAM(nn.Module):
         key = self.proj_key(local_feats) # [B, bin_num_h * bin_num_w, K, C//2]
         # Share values across bins while keeping the last stride at 1 for SDPA.
         value = self.proj_value(global_feats).expand(-1, x.shape[1], -1, -1) # [B, bin_num_h * bin_num_w, K, C//2]
+        if value.is_cuda and value.requires_grad and value.dtype in (torch.float16, torch.bfloat16):
+            # FlashAttention backward returns unexpected strides for a broadcast value under Inductor.
+            value = value.contiguous()
 
         out = F.scaled_dot_product_attention(query, key, value, scale=1.0, dropout_p=0.0)
         out = out.reshape(B, -1, rH, rW, value.shape[-1]) # [B, bin_num_h * bin_num_w, rH, rW, C//2]

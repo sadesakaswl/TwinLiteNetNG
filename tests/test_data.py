@@ -46,20 +46,22 @@ class GPUDataTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available() and os.getenv("TWIN_TEST_COMPILE") == "1", "slow CUDA compile test")
     def test_compiled_training_resume(self) -> None:
         # Exercise compiled batches, the eager tail and the next epoch's new learning rate.
+        # Isolate this run from compiled graphs for unrelated test fixture sizes.
+        torch._dynamo.reset()
         for folder in ("images", "drivable_area_annotations", "lane_line_annotations"):
-            directory = self.root / folder / "train"
-            for i in range(2, 9):
-                shutil.copyfile(directory / f"{i % 2}.png", directory / f"{i}.png")
+            for split, count in (("train", 9), ("val", 5)):
+                directory = self.root / folder / split
+                for i in range(1, count):
+                    shutil.copyfile(directory / "0.png", directory / f"{i}.png")
         output = self.root / "run"
         args = ["train", "--device", "cuda", "--config", "nano",
                 "--batch-size", "2", "--num-workers", "0", "--data-root", str(self.root), "--save-dir", str(output)]
         checkpoint = output / "checkpoint.pth.tar"
         # Alternate sampled and unsampled steps under strict compilation.
-        args.extend(["--tensorboard", str(output / "events"), "--log-interval", "2"])
+        args.extend(["--tensorboard", str(output / "events"), "--log-interval", "2", "--verbose"])
         with torch._dynamo.config.patch(error_on_recompile=True):
             main([*args, "--max-epochs", "2"])
-        # Resume creates a new optimizer instance and can require a new graph.
-        main([*args, "--max-epochs", "3", "--resume", str(checkpoint)])
+            main([*args, "--max-epochs", "3", "--resume", str(checkpoint)])
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
         self.assertEqual(state["updates"], 15)
         self.assertEqual(state["global_step"], 15)
@@ -69,6 +71,10 @@ class GPUDataTests(unittest.TestCase):
         self.assertEqual([e.step for e in events.Scalars("train/loss_mean")], [2, 4, 5, 6, 8, 10, 12, 14, 15])
         self.assertGreater(events.Scalars("train/vram_reserved_mib")[-1].value, 0)
         self.assertEqual([e.step for e in events.Scalars("optim/adamw/grad_norm")], list(range(2, 16, 2)))
+        self.assertTrue(state["scaler"])
+        validation = events.Scalars("Validation/Loss")
+        self.assertEqual(len(validation), 3)
+        self.assertTrue(all(torch.isfinite(torch.tensor(event.value)) for event in validation))
         self.assertTrue(state["optimizer"]["state"])
         self.assertTrue(state["optimizer"]["param_groups"][0]["fused"])
         self.assertTrue(all(torch.isfinite(value).all() for value in state["state_dict"].values()))
