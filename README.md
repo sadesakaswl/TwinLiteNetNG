@@ -130,7 +130,7 @@ All compiled paths use `mode="max-autotune"`. The training objective covers norm
 
 Compilation costs time and memory. The training objective requires a full graph (`fullgraph=True`). A short final batch runs the objective and backward eagerly on CUDA instead of specializing another graph, padding, or dropping samples. If the entire dataset is smaller than the requested batch, its actual size is the compiled size. The first training batch runs the objective eagerly to allocate reusable gradient buffers outside CUDA graph storage. Full-resolution transfers can increase pinned memory use; reduce `--num-workers` or `--batch-size` if needed. Avoid `--verbose` when timing because scalar logging synchronizes CUDA. Run `TWIN_TEST_COMPILE=1 uv run python -m unittest discover -s tests` to include the CUDA training/resume integration test.
 
-The AdamW-only training configuration uses one `torch.optim.AdamW` optimizer with `fused=True` for all parameters on CPU and CUDA. `--compile` does not compile the optimizer step. The learning rate follows an epoch-based cosine decay schedule with no warmup. `lr` in the hyperparameter TOML sets the first epoch's rate (default `0.0005`), and the rate reaches exactly zero on the last epoch specified by `--max-epochs`. A single-epoch run uses the initial rate. Resume uses the next epoch's position on the cosine curve; changing `--max-epochs` when resuming changes the curve.
+Training uses `torch.optim.AdamW` with `fused=True` for all parameters on CPU and CUDA. `--compile` does not compile the optimizer step. The learning rate follows an epoch-based cosine decay schedule with no warmup. `lr` in the hyperparameter TOML sets the first epoch's rate (default `0.0005`), and the rate reaches exactly zero on the last epoch specified by `--max-epochs`. A single-epoch run uses the initial rate. Resume uses the next epoch's position on the cosine curve; changing `--max-epochs` when resuming changes the curve.
 
 ### TensorBoard
 
@@ -161,7 +161,7 @@ The lane head learns its final 2× upsampling: its classifier predicts `2 × 4` 
 
 Use the same model size and task for resume, evaluation, and inference. Only weights matching the current hybrid normalization, linear classifiers, lane PixelShuffle decoder, 5×3 lane refinement kernel, and independent dual-head fine skip projections are supported. Older BatchNorm, convolutional classifier, pre-PixelShuffle lane, 5×1 lane refinement, and pre-split dual-head checkpoints are not converted. In particular, older dual-head checkpoints store one shared `skip_projection.fine` weight, whereas dual-head models now expect `skip_projection.fine_da` and `skip_projection.fine_ll`; the shared `skip_projection.coarse` key is unchanged. Single-task checkpoints keep the `skip_projection.fine` key.
 
-Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training. AdamW-only training saves a single optimizer state. Older hybrid optimizer checkpoints are incompatible with `--resume`, but their model weights remain usable for evaluation and inference if the architecture matches.
+Training saves `model_<epoch>.pth` weights and a `checkpoint.pth.tar` in `--save-dir` (default: `testv3`). Use `--resume path/to/checkpoint.pth.tar` with the same model configuration and task to continue training.
 
 ## Evaluation and photo inference
 
