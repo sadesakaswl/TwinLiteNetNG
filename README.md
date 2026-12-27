@@ -105,9 +105,7 @@ We recommend the dataset directory structure to be the following:
 │ │ ├─val
 ```
 
-Pass the dataset path with `--data-root` (default: `../bdd100k`). Each photo and its paired PNG annotations must share a filename stem. Single-task training and evaluation read only the selected annotation directory.
-
-For lane-line tasks, [CULane](https://xingangpan.github.io/projects/CULane.html) is required alongside BDD100K. Extract the CULane train/validation image archives and `list.tar.gz` into a `culane/` directory next to `bdd100k/`. The loader reads `list/train.txt` or `list/val.txt` and rasterizes each photo's neighboring `.lines.txt` file as a binary mask with 16-pixel-wide lines at the photo's original resolution. Photos and masks are resized together to the model's `360×640` content area without preserving the original aspect ratio. Pre-rendered PNG labels are not needed.
+Pass the dataset path with `--data-root` (default: `../bdd100k`). Each photo and its paired PNG annotations must share a filename stem. Single-task runs require only the selected annotations.
 
 ## Training
 
@@ -116,7 +114,7 @@ uv run twinlitenetng train --data-root /path/to/bdd100k --config nano
 uv run twinlitenetng train --data-root /path/to/bdd100k --config nano --task LL
 ```
 
-Training with `--task LL` or `--task both` (the default) requires both datasets and their train/validation splits. CULane is loaded from the `culane/` directory next to the BDD100K root specified by `--data-root` (`../culane` by default), with no separate flag. Each epoch shuffles the training images from both datasets together. CULane contributes only to the lane-line loss. `--task DA` uses only BDD100K.
+Training uses the BDD100K train and validation splits for every task. The default `--task both` requires both sets of annotations.
 
 Use `--task DA` for drivable area only, `--task LL` for lane lines only, or omit it to train both. Choose `nano` (default), `small`, `medium`, or `large` with `--config`. To override hyperparameters, pass `--hyp path/to/overrides.toml`; omitted keys retain their defaults. See [the TOML example](src/twinlitenetng/hyperparameters/twinlitev2_hyper.toml) for all settings. Legacy YAML files are no longer read.
 
@@ -147,7 +145,7 @@ uv run tensorboard --logdir runs
 
 `--log-interval` defaults to 100 training steps. Compare windowed total, focal and Tversky loss with validation DA mIoU and LL IoU rather than judging individual noisy batches. Gradient and update statistics are sampled, not averaged over every step. Timing includes data loading and initial compilation, so use later windows to compare throughput. Leave `--verbose` off to avoid synchronizing loss values every batch.
 
-Each epoch logs BDD100K validation loss, metrics, and examples, using EMA weights when enabled. For `LL` and `both`, CULane is evaluated separately and logs `Validation/CULane_LL_Loss`, `Validation/CULane_LL_IoU`, and `Validation/CULane_LL_Accuracy`. `Validation/BDD100K_Loss` covers the selected task(s) on BDD100K, while `Validation/CULane_LL_Loss` is lane-line only on CULane. `Validation/Loss` is the overall mean weighted by the number of validation images per dataset; with BDD100K alone it equals `Validation/BDD100K_Loss`. CULane IoU is pixel-level, not the official lane-instance F1. `--resume` restores the automatic run ID and step counter. If using a custom directory, pass the same `--tensorboard DIR` again. For older checkpoints the initial step is estimated from completed epochs and the current loader length.
+Each epoch logs BDD100K validation loss, metrics, and examples, using EMA weights when enabled. `Validation/Loss` and `Validation/BDD100K_Loss` both report the loss for the selected task(s). Lane-line IoU is pixel-level. `--resume` restores the automatic run ID and step counter. If using a custom directory, pass the same `--tensorboard DIR` again. For older checkpoints the initial step is estimated from completed epochs and the current loader length.
 
 ### Muon architecture
 
@@ -172,7 +170,7 @@ uv run twinlitenetng eval --data-root /path/to/bdd100k --config nano --weight pa
 uv run twinlitenetng infer --config nano --weight path/to/model.pth --source inference/images
 ```
 
-`eval` reports BDD100K validation scores; for `LL` and `both`, it also requires the CULane validation split and reports its lane-line scores separately.
+`eval` reports BDD100K validation scores for the selected task(s).
 
 For repeated inference with stable input shapes, `--compile` wraps only the model forward in `@torch.compile(mode="max-autotune", fullgraph=True, dynamic=True)`. It works with `eval` and `infer`. Compilation is lazy: the first call can take seconds and new shapes may trigger recompilation. Leave it off for one-off photos. For example:
 

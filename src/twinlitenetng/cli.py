@@ -26,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="TwinLiteNet+ drivable-area and lane-line segmentation")
     commands = parser.add_subparsers(dest="command", required=True)
     training = commands.add_parser("train", help="train one or both segmentation heads")
-    evaluation = commands.add_parser("eval", aliases=["val"], help="evaluate on BDD100K and on CULane for lane-line tasks")
+    evaluation = commands.add_parser("eval", aliases=["val"], help="evaluate on BDD100K")
     inference = commands.add_parser("infer", aliases=["demo"], help="save segmentation overlays for photos")
 
     for command in (training, evaluation, inference):
@@ -83,8 +83,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if args.compile:
                 model = CompiledInference(model).eval()
             if args.command in {"eval", "val"}:
-                for dataset, loader in data.validation_loaders(Hyperparameters(), device).items():
-                    evaluate(model, loader, args.task, args.verbose, dataset=dataset)
+                evaluate(model, data.loader("val", Hyperparameters(), device), args.task, args.verbose)
             else:
                 infer(model, args.source, args.save_dir, args.img_size, args.task)
     except (OSError, ValueError, RuntimeError) as error:
