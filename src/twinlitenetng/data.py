@@ -1,9 +1,12 @@
+import csv
+import json
 import math
 import random
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from PIL import Image, ImageDraw
 from torch import Tensor
 from torch.utils.data import Dataset
 from torchvision.io import ImageReadMode, decode_image
@@ -391,6 +394,82 @@ LABEL_DIRS = {"DA": "drivable_area_annotations", "LL": "lane_line_annotations"}
 def _read_mask(path: Path) -> Tensor:
     mask = decode_image(str(path), mode=ImageReadMode.GRAY)
     return (mask.to(torch.int32) >> 8).to(torch.uint8) if mask.dtype == torch.uint16 else mask
+
+
+class IDDRoad(Dataset):
+    """IDD training polygons, with no lane supervision."""
+
+    def __init__(self, root: Path, hyp: Hyperparameters) -> None:
+        self.hyp = hyp
+        self.samples = []
+        for path in sorted((root / "leftImg8bit/train").glob("*/*_leftImg8bit.*")):
+            name = path.stem.removesuffix("_leftImg8bit") + "_gtFine_polygons.json"
+            annotation = root / "gtFine/train" / path.parent.name / name
+            if not annotation.is_file():
+                raise FileNotFoundError(f"Missing annotation: {annotation}")
+            self.samples.append((path, annotation))
+        if not self.samples:
+            raise ValueError(f"No IDD training images in {root}")
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, Tensor]:
+        path, annotation = self.samples[index]
+        photo = read_photo(path)
+        data = json.loads(annotation.read_bytes())
+        h, w = photo.shape[-2:]
+        if (w, h) != (data["imgWidth"], data["imgHeight"]):
+            raise ValueError(f"IDD image and polygon dimensions differ: {path}")
+        mask = Image.new("L", (w, h), 2)
+        draw = ImageDraw.Draw(mask)
+        ignored = {"drivable fallback", "unlabeled", "out of roi", "rectification border", "ego vehicle"}
+        for obj in data["objects"]:
+            if obj.get("deleted") or len(obj["polygon"]) < 3:
+                continue
+            label = obj["label"]
+            value = 2 if label in ignored else int(label == "road")
+            draw.polygon([tuple(point) for point in obj["polygon"]], fill=value)
+        ids = TF.pil_to_tensor(mask)
+        masks = tuple((ids == i).byte() * 255 for i in (1, 2))
+        image, (road, ignore) = prepare_sample(photo, masks, self.hyp, True)
+        return image, road * ignore[0]
+
+
+class LaneNegatives(Dataset):
+    """One reviewed, paint-free rectangle per row, in original image pixels."""
+
+    def __init__(self, manifest: Path) -> None:
+        self.rows = []
+        with manifest.open(newline="", encoding="utf-8") as file:
+            reader = csv.reader(file)
+            if next(reader, None) != ["image", "x1", "y1", "x2", "y2"]:
+                raise ValueError("LL negatives CSV must start with image,x1,y1,x2,y2")
+            for name, *coords in reader:
+                x1, y1, x2, y2 = map(int, coords)
+                self.rows.append((manifest.parent / name, x1, y1, x2, y2))
+        if not self.rows:
+            raise ValueError("LL negatives CSV has no reviewed boxes")
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, Tensor]:
+        path, x1, y1, x2, y2 = self.rows[index]
+        image = read_photo(path)
+        h, w = image.shape[-2:]
+        if not (0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h):
+            raise ValueError(f"Invalid LL negative box for {path}")
+        # Round inward so neighboring pixels outside the reviewed box stay ignored.
+        height, width = LABEL_SIZE
+        left, right = math.ceil(x1 * width / w), x2 * width // w
+        top, bottom = math.ceil(y1 * height / h), y2 * height // h
+        if left >= right or top >= bottom:
+            raise ValueError(f"LL negative box too small after resizing: {path}")
+        mask = torch.zeros(LABEL_SIZE, dtype=torch.bool)
+        mask[top:bottom, left:right] = True
+        image = F.pad(resize_image(image, LABEL_SIZE), (0, 0, PAD_ROWS, PAD_ROWS), value=PADDING)
+        return image, mask
 
 
 class RawBDD100K(Dataset[RawSample]):

@@ -44,6 +44,32 @@ Both tasks are enabled by default. Add `--task DA` or `--task LL` for a single t
 
 Weights are saved to `testv3/model_<epoch>.pth`. To resume, add `--resume testv3/checkpoint.pth.tar` to the training command.
 
+### Optional IDD road supervision
+
+```sh
+uv run twinlitenetng train --config large --batch-size 6 --idd-root ../IDD
+```
+
+Merge both IDD parts under one root, preserving sequence directories:
+
+```text
+../IDD/leftImg8bit/train/<sequence>/<frame>_leftImg8bit.{png,jpg}
+../IDD/gtFine/train/<sequence>/<frame>_gtFine_polygons.json
+```
+
+With `--task both` (default) or `--task DA`, `--idd-root` adds one shuffled IDD image per BDD training step (6 BDD + 1 IDD above). `road` is DA foreground, including opposing traffic lanes. Uncovered pixels, `drivable fallback`, `unlabeled`, `out of roi`, `rectification border` and `ego vehicle` are ignored; other labeled pixels are background. IDD contributes no LL loss. Validation stays BDD-only. Repeat `--idd-root` on resume.
+
+### Optional LL hard negatives
+
+Add `--ll-negatives reviewed.csv` to `train` (LL or both) and repeat it on resume. Each step samples one extra image with replacement. Only the reviewed box contributes a background focal loss (weight 0.1); DA, Tversky and validation stay BDD-only.
+
+```csv
+image,x1,y1,x2,y2
+images/road.jpg,120,210,155,300
+```
+
+Paths are relative to the CSV. Use original pixel coordinates with exclusive right/bottom edges. Review each box for visible paint before inclusion; raw RDD2022 damage boxes can overlap lane lines.
+
 ## Evaluation and inference
 
 Use the same `--config` and `--task` as training. Train from scratch: original TwinLiteNet+ and earlier NG checkpoints are incompatible with this ESP + RMSNorm architecture.

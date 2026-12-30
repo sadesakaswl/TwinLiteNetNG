@@ -1,4 +1,5 @@
 import io
+import json
 import math
 import tempfile
 import unittest
@@ -9,6 +10,73 @@ import torch
 from torchvision.io import write_jpeg, write_png
 
 from twinlitenetng.cli import build_parser, main
+from twinlitenetng.data import LABEL_SIZE, PAD_ROWS, LaneNegatives
+from twinlitenetng.settings import Hyperparameters
+from twinlitenetng.training import SegmentationLoss, TrainingObjective
+
+
+class IDDTests(unittest.TestCase):
+    def test_idd_only_supervises_valid_da_pixels(self):
+        class Heads(torch.nn.Module):
+            def forward(self, x):
+                return da[:len(x)], ll[:len(x)]
+
+        shape = (3, 2, 2 * PAD_ROWS + 3, 4)
+        da = torch.zeros(shape, requires_grad=True)
+        ll = torch.zeros(shape, requires_grad=True)
+        objective = TrainingObjective(Heads(), SegmentationLoss(Hyperparameters(), "both"))
+        photo = torch.zeros(1, 3, *shape[-2:])
+        target = torch.zeros(1, 2, 3, 4)
+        target[:, 0] = 1
+        road = target.flip(1)
+        road[:, :, 0] = 0
+        negative = (photo, torch.ones(1, 3, 4, dtype=torch.bool))
+        loss, _ = objective(photo, (target, target), negative, (photo, road))
+        loss.backward()
+        self.assertEqual(da.grad[1, :, PAD_ROWS].count_nonzero(), 0)
+        self.assertLess(da.grad[1, 1, PAD_ROWS + 1, 0], 0)
+        self.assertEqual(ll.grad[1].count_nonzero(), 0)
+        self.assertGreater(ll.grad[0].count_nonzero(), 0)
+        self.assertGreater(ll.grad[2].count_nonzero(), 0)
+        self.assertEqual(da.grad[2].count_nonzero(), 0)
+
+
+class LaneNegativeTests(unittest.TestCase):
+    def test_only_reviewed_lane_pixels_receive_extra_gradients(self):
+        class Heads(torch.nn.Module):
+            def forward(self, x):
+                return da[:len(x)], ll[:len(x)]
+
+        shape = (2, 2, 2 * PAD_ROWS + 3, 4)
+        da = torch.randn(shape, requires_grad=True)
+        ll = torch.randn(shape, requires_grad=True)
+        objective = TrainingObjective(Heads(), SegmentationLoss(Hyperparameters(), "both"))
+        photo = torch.zeros(1, 3, *shape[-2:])
+        target = torch.zeros(1, 2, 3, 4)
+        target[:, 0] = 1
+        mask = torch.zeros(1, 3, 4, dtype=torch.bool)
+        mask[0, 1, 2] = True
+        base, _ = objective(photo, (target, target))
+        mixed, _ = objective(photo, (target, target), (photo, mask))
+        (mixed - base).backward()
+        self.assertEqual(da.grad.count_nonzero(), 0)
+        self.assertEqual(ll.grad.count_nonzero(), 2)
+        self.assertGreater(ll.grad[1, 1, PAD_ROWS + 1, 2], 0)
+        self.assertLess(ll.grad[1, 0, PAD_ROWS + 1, 2], 0)
+
+    def test_reviewed_box_resizes_inside_original_bounds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "reviewed.csv"
+            write_png(torch.zeros(3, 720, 1280, dtype=torch.uint8), str(path.parent / "road.png"))
+            path.write_text("image,x1,y1,x2,y2\nroad.png,1,3,11,15\nroad.png,-1,0,20,20\n")
+            dataset = LaneNegatives(path)
+            image, mask = dataset[0]
+            self.assertEqual(image.shape, (3, 384, 640))
+            expected = torch.zeros(LABEL_SIZE, dtype=torch.bool)
+            expected[2:7, 1:5] = True
+            torch.testing.assert_close(mask, expected)
+            with self.assertRaisesRegex(ValueError, "Invalid LL negative box"):
+                dataset[1]
 
 
 class TensorBoardTests(unittest.TestCase):
@@ -58,11 +126,20 @@ class TensorBoardTests(unittest.TestCase):
                     write_png(mask, str(da / f"{i}.png"))
                     write_png(mask.flip(-1), str(ll / f"{i}.png"))
 
+            idd_images = root / "leftImg8bit/train/1"
+            idd_labels = root / "gtFine/train/1"
+            idd_images.mkdir(parents=True)
+            idd_labels.mkdir(parents=True)
+            write_jpeg(image, str(idd_images / "frame_leftImg8bit.jpg"))
+            (idd_labels / "frame_gtFine_polygons.json").write_text(json.dumps({
+                "imgWidth": 64, "imgHeight": 36,
+                "objects": [{"label": "road", "polygon": [[0, 20], [63, 20], [63, 35], [0, 35]]}],
+            }))
             models = root / "models"
             checkpoint = models / "checkpoint.pth.tar"
             train = [
                 "train", "--task", "DA", "--data-root", temp, "--device", "cpu", "--num-workers", "0",
-                "--save-dir", str(models), "--log-interval", "2",
+                "--save-dir", str(models), "--log-interval", "2", "--idd-root", temp,
             ]
             main([*train, "--batch-size", "2", "--max-epochs", "1"])
             state = torch.load(checkpoint, weights_only=True)

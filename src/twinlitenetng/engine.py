@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler
 from tqdm import tqdm
 
-from .data import BDD100K, PAD_ROWS, RawBDD100K, collate_raw, prepare_cuda_batch
+from .data import BDD100K, IDDRoad, PAD_ROWS, LaneNegatives, RawBDD100K, collate_raw, prepare_cuda_batch
 from .model import SingleLiteNetPlus, TwinLiteNetPlus
 from .settings import Hyperparameters, TaskSelection, selected_tasks
 from .training import SegmentationLoss, TrainingObjective, update_ema
@@ -110,6 +110,8 @@ class TrainingOptions:
     compile: bool | None = None
     tensorboard: Path | bool = True
     log_interval: int = 100
+    ll_negatives: Path | None = None
+    idd_root: Path | None = None
 
 
 class ModelEMA:
@@ -230,6 +232,23 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     total_params = sum(p.numel() for p in model.parameters())
     train_loader = data.loader("train", hyp, device, cuda_transforms=options.compile)
     val_loader = data.loader("val", hyp, device, cuda_transforms=options.compile)
+    idd_loader = None
+    if options.idd_root is not None:
+        if data.task == "LL":
+            raise ValueError("--idd-root requires --task DA or both")
+        roads = IDDRoad(options.idd_root, hyp)
+        idd_loader = DataLoader(
+            roads, sampler=RandomSampler(roads, num_samples=len(train_loader)),
+            num_workers=min(data.workers, 2), pin_memory=device.type == "cuda",
+        )
+        print(f"IDD: {len(roads):,} training images, one extra DA-only sample per step")
+    negative_loader = None
+    if options.ll_negatives is not None:
+        if data.task == "DA":
+            raise ValueError("--ll-negatives requires --task LL or both")
+        negatives = LaneNegatives(options.ll_negatives)
+        sampler = RandomSampler(negatives, replacement=True, num_samples=len(train_loader))
+        negative_loader = DataLoader(negatives, sampler=sampler, pin_memory=device.type == "cuda")
     criterion = SegmentationLoss(hyp, data.task).to(device)
     objective = TrainingObjective(model, criterion)
     full_batch = min(data.batch_size, len(train_loader.dataset))
@@ -280,6 +299,8 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
         model.train()
         if monitor is not None:
             monitor.start_epoch(epoch + 1, lr)
+        negative_batches = iter(negative_loader) if negative_loader is not None else None
+        idd_batches = iter(idd_loader) if idd_loader is not None else None
         with tqdm(train_loader, disable=not data.verbose, desc="Training") as batches:
             for batch_index, (_, images, targets) in enumerate(batches, start=1):
                 images = images.to(device, non_blocking=True)
@@ -287,7 +308,15 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
                 # Avoid specializing a second graph for the short final batch.
                 compiled_batch = options.compile and global_step > first_step and images.shape[0] == full_batch
                 compute = objective.compiled if compiled_batch else objective
-                loss, losses = compute(images, labels)
+                extra = None
+                if negative_batches is not None:
+                    photo, mask = next(negative_batches)
+                    extra = photo.to(device, non_blocking=True), mask.to(device, non_blocking=True)
+                idd = None
+                if idd_batches is not None:
+                    photo, road = next(idd_batches)
+                    idd = photo.to(device, non_blocking=True), road.to(device, non_blocking=True)
+                loss, losses = compute(images, labels, extra, idd)
                 scaler.scale(loss).backward()
                 show_loss = data.verbose and (
                     (global_step + 1) % options.log_interval == 0 or batch_index == len(train_loader)

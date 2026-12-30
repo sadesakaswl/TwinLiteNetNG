@@ -19,17 +19,21 @@ class SegmentationLoss(nn.Module):
             for head in selected_tasks(task)
         )
 
-    def forward(self, logits: tuple[Tensor, ...], targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor]:
+    def forward(
+        self, logits: tuple[Tensor, ...], targets: tuple[Tensor, ...], *, masked_da: bool = False,
+    ) -> tuple[Tensor, Tensor]:
         focal_losses, tversky_losses = [], []
-        for prediction, target, (alpha, gamma) in zip(logits, targets, self.heads, strict=True):
+        for i, (prediction, target, (alpha, gamma)) in enumerate(zip(logits, targets, self.heads, strict=True)):
             prediction = prediction[:, :, PAD_ROWS:-PAD_ROWS].float()
             target = target.float()
-            negative = 1 - target
+            # Ignored IDD pixels have neither a foreground nor a background label.
+            valid = target.sum(1, keepdim=True) if masked_da and i == 0 else None
+            negative = (valid if valid is not None else 1) - target
             bce = F.binary_cross_entropy_with_logits(prediction, target, reduction="none")
             weight = self.hyp.alpha3 * target + (1 - self.hyp.alpha3) * negative
             dims = (0, 2, 3)
             focal = (1 - (-bce).exp()).pow(self.hyp.gamma3) * bce * weight
-            focal_losses.append(focal.mean(dims).sum())
+            focal_losses.append(focal.mean(dims).sum() if valid is None else focal.sum() / valid.sum().clamp_min(1))
 
             probability = prediction.softmax(dim=1)
             overlap = (probability * target).sum(dims)
@@ -54,6 +58,14 @@ def update_ema(averages: tuple[Tensor, ...], sources: tuple[Tensor, ...], update
     torch._foreach_add_(averages, torch._foreach_mul(sources, weight))
 
 
+def lane_negative_loss(logits: Tensor, mask: Tensor) -> Tensor:
+    # Focal loss for background only: emphasize confident false lane predictions.
+    ll = logits[:, :, PAD_ROWS:-PAD_ROWS].float()
+    margin = ll[:, 1] - ll[:, 0]
+    penalty = margin.sigmoid().square() * F.softplus(margin)
+    return (penalty * mask).sum() / mask.sum().clamp_min(1)
+
+
 class TrainingObjective(nn.Module):
     def __init__(self, model: nn.Module, criterion: SegmentationLoss) -> None:
         super().__init__()
@@ -61,15 +73,33 @@ class TrainingObjective(nn.Module):
         self.criterion = criterion
 
     @torch.compile(mode="max-autotune", fullgraph=True, dynamic=False)
-    def compiled(self, images, targets):
-        return self(images, targets)
+    def compiled(self, images, targets, negatives=None, idd=None):
+        return self(images, targets, negatives, idd)
 
-    def forward(self, images: Tensor, targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor]:
+    def forward(
+        self, images: Tensor, targets: tuple[Tensor, ...], negatives: tuple[Tensor, Tensor] | None = None,
+        idd: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        bdd_count = images.shape[0]
+        if idd is not None:
+            images = torch.cat((images, idd[0]))
+            targets = (torch.cat((targets[0], idd[1])), *targets[1:])
+        count = images.shape[0]
+        if negatives is not None:
+            images = torch.cat((images, negatives[0]))
         # Keep the loss reductions and backward outside autocast, including on eager tail batches.
         with torch.autocast("cuda", dtype=torch.float16, enabled=images.is_cuda):
             output = self.model(images.float() / 255.0)
         heads = (output,) if isinstance(output, Tensor) else output
-        focal, tversky = self.criterion(heads, targets)
+        if negatives is not None:
+            # LL is the last head for both supported tasks (both and LL).
+            penalty = lane_negative_loss(heads[-1][count:], negatives[1])
+            heads = tuple(head[:count] for head in heads)
+        if idd is not None and len(heads) == 2:
+            heads = heads[0], heads[1][:bdd_count]
+        focal, tversky = self.criterion(heads, targets, masked_da=idd is not None)
+        if negatives is not None:
+            focal = focal + 0.1 * penalty
         # Only the total participates in AOTAutograd's compiled backward.
         loss = focal + tversky
         return loss, torch.stack((loss.detach(), focal.detach(), tversky.detach()))
