@@ -48,7 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
     training.add_argument("--max-epochs", "--max_epochs", type=positive_int, default=100)
     training.add_argument("--save-dir", "--savedir", type=Path, default=Path("testv3"))
     training.add_argument("--hyp", type=Path, help="TOML file overriding default hyperparameters")
-    training.add_argument("--idd-root", type=Path, help="add one IDD road image per training step (DA only)")
+    idd = training.add_mutually_exclusive_group()
+    idd.add_argument("--idd-root", type=Path, default=Path("../IDD"), help="IDD root for DA training (default: ../IDD)")
+    idd.add_argument("--no-idd", dest="idd_root", action="store_const", const=None, help="disable IDD road supervision")
     training.add_argument("--ll-negatives", type=Path, metavar="CSV", help="reviewed paint-free boxes for LL training")
     training.add_argument("--resume", type=Path, help="resume from checkpoint.pth.tar")
     training.add_argument("--ema", action=argparse.BooleanOptionalAction, default=True,
@@ -78,7 +80,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             options = TrainingOptions(
                 args.config, data, device, args.max_epochs, args.save_dir, args.resume, args.ema, args.compile,
                 tensorboard=args.tensorboard, log_interval=args.log_interval, ll_negatives=args.ll_negatives,
-                idd_root=args.idd_root,
+                idd_root=None if args.task == "LL" else args.idd_root,
             )
             train(options, Hyperparameters.load(args.hyp))
         else:

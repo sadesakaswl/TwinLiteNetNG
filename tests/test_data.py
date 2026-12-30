@@ -54,7 +54,7 @@ class GPUDataTests(unittest.TestCase):
                 for i in range(1, count):
                     shutil.copyfile(directory / "0.png", directory / f"{i}.png")
         output = self.root / "run"
-        args = ["train", "--device", "cuda", "--config", "nano",
+        args = ["train", "--no-idd", "--device", "cuda", "--config", "nano",
                 "--batch-size", "2", "--num-workers", "0", "--data-root", str(self.root), "--save-dir", str(output)]
         checkpoint = output / "checkpoint.pth.tar"
         # Alternate sampled and unsampled steps under strict compilation.

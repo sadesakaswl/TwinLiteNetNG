@@ -93,6 +93,8 @@ class TensorBoardTests(unittest.TestCase):
     def test_training_defaults_and_opt_out(self) -> None:
         parser = build_parser()
         args = parser.parse_args(["train"])
+        self.assertEqual(args.idd_root, Path("../IDD"))
+        self.assertIsNone(parser.parse_args(["train", "--no-idd"]).idd_root)
         self.assertIsNone(args.compile)  # Resolved after device selection.
         self.assertTrue(args.ema)
         self.assertIs(args.tensorboard, True)

@@ -44,10 +44,10 @@ Both tasks are enabled by default. Add `--task DA` or `--task LL` for a single t
 
 Weights are saved to `testv3/model_<epoch>.pth`. To resume, add `--resume testv3/checkpoint.pth.tar` to the training command.
 
-### Optional IDD road supervision
+### IDD road supervision (enabled by default)
 
 ```sh
-uv run twinlitenetng train --config large --batch-size 6 --idd-root ../IDD
+uv run twinlitenetng train --config large --batch-size 6 --no-idd  # BDD only
 ```
 
 Merge both IDD parts under one root, preserving sequence directories:
@@ -57,7 +57,7 @@ Merge both IDD parts under one root, preserving sequence directories:
 ../IDD/gtFine/train/<sequence>/<frame>_gtFine_polygons.json
 ```
 
-With `--task both` (default) or `--task DA`, `--idd-root` adds one shuffled IDD image per BDD training step (6 BDD + 1 IDD above). `road` is DA foreground, including opposing traffic lanes. Uncovered pixels, `drivable fallback`, `unlabeled`, `out of roi`, `rectification border` and `ego vehicle` are ignored; other labeled pixels are background. IDD contributes no LL loss. Validation stays BDD-only. Repeat `--idd-root` on resume.
+With `--task both` (default) or `--task DA`, training adds one shuffled IDD image per BDD step by default (6 BDD + 1 IDD for `--batch-size 6`). Use `--idd-root PATH` instead of `../IDD`, or `--no-idd` to train without IDD. `--task LL` skips IDD automatically. `road` is DA foreground, including opposing traffic lanes. Uncovered pixels, `drivable fallback`, `unlabeled`, `out of roi`, `rectification border` and `ego vehicle` are ignored; other labeled pixels are background. IDD contributes no LL loss. Validation stays BDD-only. Repeat any `--idd-root` or `--no-idd` override on resume.
 
 ### Optional LL hard negatives
 
