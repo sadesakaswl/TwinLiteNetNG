@@ -3,7 +3,9 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 
-from .engine import DataOptions, TrainingOptions, evaluate, load_model, resolve_device, train
+import torch
+
+from .engine import DataOptions, TrainingOptions, evaluate, load_model, train
 from .inference import CompiledInference, infer
 from .settings import MODEL_CONFIGS, TASKS, Hyperparameters
 
@@ -32,7 +34,6 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (training, evaluation, inference):
         command.add_argument("--config", choices=tuple(MODEL_CONFIGS), default="nano", help="model size (default: nano)")
         command.add_argument("--task", choices=TASKS, default="both", help="DA: drivable area; LL: lane lines (default: both)")
-        command.add_argument("--device", default="auto", help="auto (default), cpu, cuda, or cuda:N")
     default_workers = os.process_cpu_count() or 1
     for command in (training, evaluation):
         command.add_argument("--data-root", type=Path, default=Path("../bdd100k"), help="BDD100K root (default: ../bdd100k)")
@@ -73,7 +74,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        device = resolve_device(args.device)
+        device = torch.accelerator.current_accelerator(check_available=True) or torch.device("cpu")
         if args.command in {"train", "eval", "val"}:
             data = DataOptions(args.data_root, args.batch_size, args.num_workers, args.task, args.verbose)
         if args.command == "train":

@@ -155,19 +155,21 @@ class PortTests(unittest.TestCase):
             _, _, (target,) = BDD100K(root, "val", "LL", Hyperparameters())[0]
             torch.testing.assert_close(target[1].bool(), mask[0].bool())
 
-    def test_resume_rejects_legacy_hybrid_checkpoint(self) -> None:
+    @patch.object(torch.accelerator, "current_accelerator", return_value=None)
+    def test_resume_rejects_legacy_hybrid_checkpoint(self, _current) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "hybrid.pth.tar"
             torch.save({"epoch": 1, "state_dict": TwinLiteNetPlus("nano").state_dict(),
                         "optimizers": {"muon": {}, "adamw": {}}, "muon_layout": "kernel_rows_v1"}, path)
             stderr = io.StringIO()
             with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
-                main(["train", "--no-tensorboard", "--device", "cpu", "--config", "nano",
+                main(["train", "--no-tensorboard", "--config", "nano",
                       "--data-root", temp, "--resume", str(path)])
             self.assertEqual(error.exception.code, 1)
             self.assertIn("--resume requires a training checkpoint with a single AdamW optimizer state", stderr.getvalue())
 
-    def test_training_evaluation_and_inference_on_cpu(self) -> None:
+    @patch.object(torch.accelerator, "current_accelerator", return_value=None)
+    def test_training_evaluation_and_inference_on_cpu(self, _current) -> None:
         old_threads = torch.get_num_threads()
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, old_threads)
@@ -196,7 +198,7 @@ class PortTests(unittest.TestCase):
                 "prob_perspective = 1", "prob_hsv = 1", "prob_flip = 1", "prob_bilateral = 1",
                 "prob_gaussian = 1", "prob_crop = 1", "width_crop = 48", "height_crop = 27",
             ]))
-            common = ["--data-root", str(root), "--device", "cpu", "--num-workers", "0", "--batch-size", "2"]
+            common = ["--data-root", str(root), "--num-workers", "0", "--batch-size", "2"]
             out = root / "models"
             for task in ("both", "LL"):
                 model_dir = out / "nano" / task
@@ -206,7 +208,7 @@ class PortTests(unittest.TestCase):
                 self.assertTrue(weight.is_file())
                 main(["eval", *common, "--task", task, "--config", "nano", "--weight", str(weight)])
                 photos = root / "overlays" / "nano" / task
-                main(["infer", "--device", "cpu", "--task", task, "--config", "nano", "--weight", str(weight),
+                main(["infer", "--task", task, "--config", "nano", "--weight", str(weight),
                       "--img-size", "63", "--source", str(root / "images" / "val"), "--save-dir", str(photos)])
                 self.assertEqual(read_photo(photos / "photo.jpg").shape, (3, 720, 1280))
             model_dir = out / "nano" / "both"

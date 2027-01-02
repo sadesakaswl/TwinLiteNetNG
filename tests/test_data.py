@@ -6,6 +6,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torch.utils.data import DataLoader
@@ -54,7 +55,7 @@ class GPUDataTests(unittest.TestCase):
                 for i in range(1, count):
                     shutil.copyfile(directory / "0.png", directory / f"{i}.png")
         output = self.root / "run"
-        args = ["train", "--no-idd", "--device", "cuda", "--config", "nano",
+        args = ["train", "--no-idd", "--config", "nano",
                 "--batch-size", "2", "--num-workers", "0", "--data-root", str(self.root), "--save-dir", str(output)]
         checkpoint = output / "checkpoint.pth.tar"
         # Alternate sampled and unsampled steps under strict compilation.
@@ -151,10 +152,10 @@ class GPUDataTests(unittest.TestCase):
 
     def test_dual_head_validation_logs_bdd100k_metrics(self) -> None:
         output = self.root / "run"
-        common = ["--task", "both", "--device", "cpu", "--num-workers", "0",
+        common = ["--task", "both", "--num-workers", "0",
                   "--batch-size", "2", "--data-root", str(self.root)]
         log = StringIO()
-        with redirect_stdout(log):
+        with patch.object(torch.accelerator, "current_accelerator", return_value=None), redirect_stdout(log):
             main(["train", *common, "--max-epochs", "1", "--save-dir", str(output),
                   "--tensorboard", str(output / "events"), "--no-ema"])
         self.assertIn("BDD100K Drivable Area:", log.getvalue())

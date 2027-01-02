@@ -21,15 +21,6 @@ if TYPE_CHECKING:
     from .monitor import TrainingMonitor
 
 
-def resolve_device(name: str) -> torch.device:
-    if name == "auto":
-        name = "cuda" if torch.cuda.is_available() else "cpu"
-    device = torch.device(name)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA was requested but is not available")
-    return device
-
-
 def create_model(config: str, task: TaskSelection, device: torch.device) -> nn.Module:
     if task == "both":
         model = TwinLiteNetPlus(config)
@@ -134,6 +125,10 @@ class ModelEMA:
         torch._foreach_add_(self.averages, self.sources, alpha=1 - decay)
 
 
+def _metric_dtype(device: torch.device) -> torch.dtype:
+    return torch.float32 if device.type == "mps" else torch.float64
+
+
 def segmentation_metrics(prediction: Tensor, target: Tensor, balanced: bool) -> Tensor:
     # Unlike CUDA bincount, a fixed-size confusion matrix needs no host size query.
     positive = target.sum()
@@ -142,7 +137,7 @@ def segmentation_metrics(prediction: Tensor, target: Tensor, balanced: bool) -> 
     counts = torch.stack((
         target.numel() - positive - predicted + true_positive, predicted - true_positive,
         positive - true_positive, true_positive,
-    )).double().reshape(2, 2)
+    )).to(_metric_dtype(prediction.device)).reshape(2, 2)
     hits = counts.diag()
     actual = counts.sum(dim=1)
     iou = hits / (actual + counts.sum(dim=0) - hits).clamp_min(1)
@@ -178,7 +173,7 @@ def evaluate(
     tasks = selected_tasks(task)
     # Keep the original batch-weighted metrics so evaluation remains comparable.
     device = next(model.parameters()).device
-    totals = torch.zeros(len(tasks), 3, dtype=torch.float64, device=device)
+    totals = torch.zeros(len(tasks), 3, dtype=_metric_dtype(device), device=device)
     loss_total = totals.new_zeros(()) if monitor is not None else None
     seen = 0
     for _, images, targets in tqdm(loader, disable=not verbose, desc="Evaluating BDD100K"):
@@ -214,7 +209,8 @@ def evaluate(
 def train(options: TrainingOptions, hyp: Hyperparameters) -> None:
     if options.compile is None:
         options = replace(options, compile=options.device.type == "cuda")
-    torch.backends.cudnn.benchmark = True
+    if options.device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
     with ExitStack() as stack:
         _train(options, hyp, stack)
 
@@ -255,7 +251,7 @@ def _train(options: TrainingOptions, hyp: Hyperparameters, stack: ExitStack) -> 
     print(f"Total network parameters: {total_params:,}")
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=hyp.lr, betas=(hyp.momentum, 0.999), eps=hyp.eps,
-        weight_decay=hyp.weight_decay, fused=True,
+        weight_decay=hyp.weight_decay, fused=device.type in ("cpu", "cuda"),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     ema = ModelEMA(model, compile=options.compile) if options.ema else None

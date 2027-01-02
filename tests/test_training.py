@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torchvision.io import write_jpeg, write_png
@@ -13,6 +14,18 @@ from twinlitenetng.cli import build_parser, main
 from twinlitenetng.data import LABEL_SIZE, PAD_ROWS, LaneNegatives
 from twinlitenetng.settings import Hyperparameters
 from twinlitenetng.training import SegmentationLoss, TrainingObjective
+
+
+class TrainingPrecisionTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_forward_uses_fp32(self):
+        model = torch.nn.Conv2d(3, 2, 1, device="cuda")
+        objective = TrainingObjective(model, SegmentationLoss(Hyperparameters(), "da"))
+        images = torch.zeros(1, 3, 2 * PAD_ROWS + 3, 4, device="cuda", dtype=torch.uint8)
+        target = torch.zeros(1, 2, 3, 4, device="cuda")
+        target[:, 0] = 1
+        model.register_forward_hook(lambda _, inputs, output: self.assertEqual(output.dtype, torch.float32))
+        objective(images, (target,))
 
 
 class IDDTests(unittest.TestCase):
@@ -105,7 +118,8 @@ class TensorBoardTests(unittest.TestCase):
         self.assertFalse(args.tensorboard)
         self.assertEqual(parser.parse_args(["train", "--tensorboard", "custom"]).tensorboard, Path("custom"))
 
-    def test_training_events_and_resume_on_cpu(self) -> None:
+    @patch.object(torch.accelerator, "current_accelerator", return_value=None)
+    def test_training_events_and_resume_on_cpu(self, _current) -> None:
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
         old_threads = torch.get_num_threads()
@@ -140,7 +154,7 @@ class TensorBoardTests(unittest.TestCase):
             models = root / "models"
             checkpoint = models / "checkpoint.pth.tar"
             train = [
-                "train", "--task", "DA", "--data-root", temp, "--device", "cpu", "--num-workers", "0",
+                "train", "--task", "DA", "--data-root", temp, "--num-workers", "0",
                 "--save-dir", str(models), "--log-interval", "2", "--idd-root", temp,
             ]
             main([*train, "--batch-size", "2", "--max-epochs", "1"])

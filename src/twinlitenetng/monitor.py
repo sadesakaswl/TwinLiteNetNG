@@ -94,9 +94,9 @@ class TrainingMonitor:
             scalars[f"{prefix}/weight_norm"] = weight_norm
             scalars[f"{prefix}/update_norm"] = update_norm
             scalars[f"{prefix}/update_to_weight_ratio"] = update_norm / max(weight_norm, 1e-12)
-        if self._device.type == "cuda":
-            scalars["train/vram_allocated_mib"] = torch.cuda.memory_allocated(self._device) / 2**20
-            scalars["train/vram_reserved_mib"] = torch.cuda.memory_reserved(self._device) / 2**20
+        if self._device.type != "cpu":
+            scalars["train/vram_allocated_mib"] = torch.accelerator.memory_allocated(self._device) / 2**20
+            scalars["train/vram_reserved_mib"] = torch.accelerator.memory_reserved(self._device) / 2**20
         for tag, value in scalars.items():
             self._writer.add_scalar(tag, value, self.step)
         self._batch_sizes.clear()

@@ -18,7 +18,7 @@ uv sync --locked
 uv run twinlitenetng --help
 ```
 
-Requires Python 3.14+. The CLI uses CUDA when available and falls back to CPU.
+Requires Python 3.14+. The CLI automatically uses the available PyTorch accelerator or falls back to CPU.
 
 ## Dataset
 

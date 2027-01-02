@@ -87,9 +87,7 @@ class TrainingObjective(nn.Module):
         count = images.shape[0]
         if negatives is not None:
             images = torch.cat((images, negatives[0]))
-        # Keep the loss reductions and backward outside autocast, including on eager tail batches.
-        with torch.autocast("cuda", dtype=torch.float16, enabled=images.is_cuda):
-            output = self.model(images.float() / 255.0)
+        output = self.model(images.float() / 255.0)
         heads = (output,) if isinstance(output, Tensor) else output
         if negatives is not None:
             # LL is the last head for both supported tasks (both and LL).
